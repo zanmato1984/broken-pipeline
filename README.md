@@ -6,7 +6,10 @@ traits-based: you provide the batch type and your status/result transport.
 
 This repository contains:
 - Core headers under `include/broken_pipeline/`
-- Unit tests under `tests/` (require Apache Arrow and GoogleTest)
+- An optional Arrow/Folly-based scheduler library under `include/broken_pipeline/schedule/`
+  and `src/schedule/`
+- Unit tests under `tests/`: `tests/core/` needs only GoogleTest; the rest also need
+  Apache Arrow, Folly and glog
 
 ## Goals
 
@@ -314,8 +317,13 @@ Lifetime:
 
 ## PipeExec: reference small-step runtime
 
-Each Pipelinexe exposes `Pipelinexe::PipeExec().TaskGroup()`, which runs the stage as a
-`TaskGroup` with dop task instances.
+Each Pipelinexe exposes two interchangeable runtimes that run the stage as a `TaskGroup`
+with dop task instances:
+- `Pipelinexe::PipeExec().TaskGroup()`: an explicit state machine.
+- `Pipelinexe::PipeExecCoro().TaskGroup()`: the same protocol written with C++20
+  coroutines (one coroutine frame per task instance).
+
+Both runtimes are covered by the same typed test suite and must behave identically.
 
 Semantics:
 - Each task instance uses TaskId as ThreadId (0..dop-1).
@@ -323,9 +331,15 @@ Semantics:
   continue on a later invocation.
 - If all unfinished channels are blocked, the task returns `TaskStatus::Blocked(awaiter)`
   built from the channels' resumers.
+- Channels are polled in index order and the runtime prefers the lowest-index channel
+  that can make progress, so a stage with several channels drains channel 0 first.
 - If an operator returns `PIPE_YIELD`, the task returns `TaskStatus::Yield()`. On the next
-  invocation, the runtime re-enters the yielding operator (input=nullopt) and expects
-  `PIPE_YIELD_BACK`.
+  invocation, the runtime resumes that same channel first, re-enters the yielding operator
+  (input=nullopt) and expects `PIPE_YIELD_BACK`, even if a lower-index channel became
+  ready in the meantime.
+- Every task call passes the `TaskContext` it was given to the operators it runs; the
+  runtimes never cache a context from an earlier call, so a scheduler may build a fresh
+  context per call.
 - If any operator returns an error Result, the plan is cancelled. The call that observes
   the error returns that error; subsequent calls return `TaskStatus::Cancelled()`.
 
@@ -359,6 +373,9 @@ What it provides:
     `TaskHint::Type::IO` and honors `TaskStatus::Yield` as an IO handoff point.
   - `NaiveParallelScheduler`: a minimal `std::async` scheduler intended for tests and
     reference usage.
+  - `ParallelCoroScheduler`: runs each task as a coroutine, cooperatively, on a worker pool.
+  - `SequentialCoroScheduler`: runs every task as a coroutine on the calling thread, which
+    makes interleavings deterministic (useful for tests and debugging).
 
 Minimal usage:
 
@@ -404,13 +421,28 @@ cmake -S . -B build -DBROKEN_PIPELINE_BUILD_SCHEDULE=ON
 cmake --build build
 ```
 
-Build and run tests (requires Arrow C++ CMake package, Folly, glog, and GoogleTest):
+Build and run the core tests (requires only GoogleTest):
 
 ```bash
-cmake --preset tests
+cmake -S . -B build -DBROKEN_PIPELINE_BUILD_TESTS=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+Build and run every test, including the schedule runtime (requires Arrow C++ CMake package,
+Folly, glog, and GoogleTest; `conda/broken-pipeline-dev.yml` provides all of them):
+
+```bash
+conda env create -f conda/broken-pipeline-dev.yml
+conda activate broken-pipeline-dev
+cmake --preset tests -DCMAKE_PREFIX_PATH="$CONDA_PREFIX"
 cmake --build --preset tests
 ctest --preset tests
 ```
+
+CI (`.github/workflows/ci.yml`) runs the core tests with GCC and Clang (Clang under
+AddressSanitizer and UndefinedBehaviorSanitizer) and the full suite in the conda
+environment.
 
 ## License
 

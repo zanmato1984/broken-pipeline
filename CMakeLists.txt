@@ -28,7 +28,8 @@ option(BROKEN_PIPELINE_BUILD_SCHEDULE "Build broken_pipeline schedule library" O
 option(BROKEN_PIPELINE_BUILD_TESTS "Build broken_pipeline tests" OFF)
 
 if(BROKEN_PIPELINE_BUILD_TESTS AND NOT BROKEN_PIPELINE_BUILD_SCHEDULE)
-  message(FATAL_ERROR "BROKEN_PIPELINE_BUILD_TESTS requires BROKEN_PIPELINE_BUILD_SCHEDULE=ON.")
+  message(STATUS "broken_pipeline: building core tests only (GoogleTest). "
+                 "Set BROKEN_PIPELINE_BUILD_SCHEDULE=ON to also build the Arrow/Folly tests.")
 endif()
 
 if(BROKEN_PIPELINE_BUILD_SCHEDULE)
