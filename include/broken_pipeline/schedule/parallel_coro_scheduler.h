@@ -30,6 +30,10 @@
 #include <memory>
 #include <vector>
 
+namespace bp::schedule::detail {
+class GroupCancellation;
+}  // namespace bp::schedule::detail
+
 namespace bp::schedule {
 
 /// @brief Coroutine scheduler that runs tasks cooperatively on a worker pool.
@@ -51,6 +55,8 @@ class ParallelCoroScheduler {
   struct TaskGroupHandle {
     std::future<Result<TaskStatus>> future;
     std::shared_ptr<std::vector<TaskStatus>> statuses;
+    /// Cancels the group, see `CancelTaskGroup`.
+    std::shared_ptr<detail::GroupCancellation> cancellation;
   };
 
   /// @brief Schedule all tasks in a TaskGroup and return a handle for completion.
@@ -59,6 +65,13 @@ class ParallelCoroScheduler {
 
   /// @brief Wait for a scheduled TaskGroup to finish and return its final status.
   Result<TaskStatus> WaitTaskGroup(TaskGroupHandle& handle) const;
+
+  /// @brief Cancels a scheduled TaskGroup: no task instance runs another step, and those
+  /// waiting on an awaiter are woken. Each task instance not yet done ends with
+  /// `TaskStatus::Cancelled()`, so the group does too unless one failed. Still wait
+  /// for the group (`WaitTaskGroup`) before releasing what its tasks use. Thread-safe;
+  /// cancelling a finished group has no effect.
+  void CancelTaskGroup(const TaskGroupHandle& handle) const;
 
   /// @brief Convenience helper to schedule a TaskGroup and wait for completion.
   Result<TaskStatus> ScheduleAndWait(const TaskGroup& group,

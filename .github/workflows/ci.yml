@@ -84,6 +84,36 @@ jobs:
           cmake --build build/consumer
           ./build/consumer/install-consumer
 
+  # Core on macOS with Apple Clang, in Release (assertions off), plus the core benchmark.
+  core-macos:
+    name: core (macOS, Apple Clang, release) + benchmark
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: brew install googletest ninja
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
+          -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+          -DBROKEN_PIPELINE_BUILD_TESTS=ON
+          -DBROKEN_PIPELINE_BUILD_BENCHMARKS=ON
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --timeout 300 --repeat until-fail:20
+
+      # Numbers from shared runners are noisy; this checks that the benchmark runs.
+      - name: Benchmark
+        run: ./build/benchmarks/broken-pipeline-step-overhead 200000
+
   # Everything, including the Arrow/Folly schedule runtime, in the conda dev environment.
   full:
     name: full (conda, Arrow + Folly)

@@ -23,6 +23,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -797,6 +798,15 @@ TEST(CoreCompileTest, StagesComeAfterEveryFeederOfASharedPipe) {
   for (std::size_t stage_id = 0; stage_id < exec.Pipelinexes().size(); ++stage_id) {
     EXPECT_EQ(exec.Pipelinexes()[stage_id].NumImplicitSources(), stage_id > 0 ? 1u : 0u);
   }
+  // Each pipe is drained in the last stage it runs in: R in 1, PX in 2, PY in 3.
+  const auto& stages = exec.Pipelinexes();
+  EXPECT_FALSE(stages[0].Drains(0, 0) || stages[0].Drains(0, 1));  // A: PX, PY
+  EXPECT_FALSE(stages[0].Drains(1, 1));                            // B: R
+  EXPECT_TRUE(stages[1].Drains(0, 0));                             // SQ: R, PX, PY
+  EXPECT_FALSE(stages[1].Drains(0, 1) || stages[1].Drains(0, 2));
+  EXPECT_TRUE(stages[2].Drains(0, 0));  // SR: PX, PY
+  EXPECT_FALSE(stages[2].Drains(0, 1));
+  EXPECT_TRUE(stages[3].Drains(0, 0));  // SX: PY
 }
 
 void ExpectCompileError(const bp::Pipeline<Traits>& pipeline, std::size_t dop,
@@ -960,6 +970,58 @@ class CountingExpandPipe final : public bp::PipeOp<Traits> {
   std::vector<Lane> lanes_;
 };
 
+/// Passes batches through; its implicit source emits `implicit_values` on every lane
+/// and roots a later pipelinexe, as a join's scan of unmatched rows would.
+class JoinLikePipe final : public bp::PipeOp<Traits> {
+ public:
+  JoinLikePipe(std::size_t dop, std::vector<long> implicit_values)
+      : dop_(dop), implicit_values_(std::move(implicit_values)) {}
+
+  bp::PipelinePipe<Traits> Pipe() override {
+    return [](const TaskContext&, bp::ThreadId, std::optional<long> input) -> OpResult {
+      if (!input.has_value()) {
+        return OpOutput::PipeSinkNeedsMore();
+      }
+      return OpOutput::PipeEven(*input);
+    };
+  }
+  std::unique_ptr<bp::SourceOp<Traits>> ImplicitSource() override {
+    return std::make_unique<BlockingListSource>(dop_, implicit_values_,
+                                                /*block_first=*/false);
+  }
+
+ private:
+  std::size_t dop_;
+  std::vector<long> implicit_values_;
+};
+
+/// Steps every lane of `group` until all finish, clearing the sink's backpressure, and
+/// calls `between_steps` after each step.
+void RunLanes(bp::TaskGroup<Traits>& group, const TaskContext& ctx, std::size_t dop,
+              const std::function<void()>& between_steps) {
+  std::vector<bool> done(dop, false);
+  for (int round = 0; round < 1000 && std::count(done.begin(), done.end(), false) > 0;
+       ++round) {
+    for (bp::TaskId lane = 0; lane < dop; ++lane) {
+      if (done[lane]) {
+        continue;
+      }
+      auto status_r = group.Task()(ctx, lane);
+      ASSERT_TRUE(status_r.ok()) << status_r.status().message();
+      const auto& status = status_r.ValueOrDie();
+      done[lane] = status.IsFinished();
+      if (status.IsBlocked()) {
+        for (auto& resumer :
+             dynamic_cast<ListAwaiter*>(status.GetAwaiter().get())->resumers) {
+          resumer->Resume();
+        }
+      }
+      between_steps();
+    }
+  }
+  ASSERT_EQ(static_cast<std::size_t>(std::count(done.begin(), done.end(), true)), dop);
+}
+
 // Two channels feed one pipe. Channel 0's source is ready only after channel 1 has
 // left output pending in the pipe; the runtime must finish that output before channel
 // 0 feeds the pipe again, and drain the pipe once per lane, after both channels.
@@ -972,33 +1034,44 @@ TEST_P(CoreTest, ChannelsSharingAPipeKeepItsContract) {
   bp::Pipeline<Traits> pipeline("P", {{&late, {&pipe}}, {&early, {&pipe}}}, &sink);
   auto exec = bp::Compile(pipeline, kDop);
   auto group = MakeGroup(exec, GetParam());
-  const auto ctx = MakeContext();
 
-  std::vector<bool> done(kDop, false);
-  for (int round = 0; round < 1000 && std::count(done.begin(), done.end(), false) > 0;
-       ++round) {
-    for (bp::TaskId lane = 0; lane < kDop; ++lane) {
-      if (done[lane]) {
-        continue;
-      }
-      auto status_r = group.Task()(ctx, lane);
-      ASSERT_TRUE(status_r.ok()) << status_r.status().message();
-      const auto& status = status_r.ValueOrDie();
-      done[lane] = status.IsFinished();
-      if (status.IsBlocked()) {  // the sink's backpressure clears
-        for (auto& resumer :
-             dynamic_cast<ListAwaiter*>(status.GetAwaiter().get())->resumers) {
-          resumer->Resume();
-        }
-      }
-      late.ResumeAll();  // channel 0's IO completes while channel 1 is mid-batch
-    }
-  }
-
-  ASSERT_EQ(std::count(done.begin(), done.end(), true), kDop);
+  // Channel 0's IO completes while channel 1 is mid-batch.
+  ASSERT_NO_FATAL_FAILURE(
+      RunLanes(group, MakeContext(), kDop, [&] { late.ResumeAll(); }));
   for (std::size_t lane = 0; lane < kDop; ++lane) {
     EXPECT_EQ(pipe.lanes_[lane].violations, std::vector<std::string>{}) << lane;
     EXPECT_EQ(pipe.lanes_[lane].drains, 1) << lane;
+    auto batches = sink.batches[lane];
+    std::sort(batches.begin(), batches.end());
+    EXPECT_EQ(batches, (std::vector<long>{-3, 1, 2, 100, 1001, 1002, 1100})) << lane;
+  }
+}
+
+// A pipe after a pipe with an implicit source runs in two pipelinexes: it gets input
+// in the first, and again from the implicit source in the second. It must be drained
+// once per lane, at the end of the second, and never fed after that.
+TEST_P(CoreTest, APipeInTwoStagesIsDrainedOnceAfterAllOfItsInput) {
+  constexpr std::size_t kDop = 2;
+  BlockingListSource source(kDop, {1, 2}, /*block_first=*/false);
+  JoinLikePipe join(kDop, {100});
+  CountingExpandPipe tail(kDop);
+  RecordingSink sink(kDop);
+  bp::Pipeline<Traits> pipeline("P", {{&source, {&join, &tail}}}, &sink);
+  auto exec = bp::Compile(pipeline, kDop);
+  ASSERT_EQ(exec.Pipelinexes().size(), 2u);
+  EXPECT_FALSE(exec.Pipelinexes()[0].Drains(0, 1));  // the tail runs again later
+  EXPECT_TRUE(exec.Pipelinexes()[1].Drains(0, 0));   // the tail's last stage
+
+  for (std::size_t stage_id = 0; stage_id < 2; ++stage_id) {
+    auto group = MakeGroup(exec, GetParam(), stage_id);
+    ASSERT_NO_FATAL_FAILURE(RunLanes(group, MakeContext(), kDop, [] {}));
+    for (std::size_t lane = 0; lane < kDop; ++lane) {
+      EXPECT_EQ(tail.lanes_[lane].violations, std::vector<std::string>{})
+          << "stage " << stage_id << ", lane " << lane;
+    }
+  }
+  for (std::size_t lane = 0; lane < kDop; ++lane) {
+    EXPECT_EQ(tail.lanes_[lane].drains, 1) << lane;
     auto batches = sink.batches[lane];
     std::sort(batches.begin(), batches.end());
     EXPECT_EQ(batches, (std::vector<long>{-3, 1, 2, 100, 1001, 1002, 1100})) << lane;

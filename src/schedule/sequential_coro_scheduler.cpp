@@ -151,6 +151,8 @@ class SequentialCoroHandle {
 
   Result<TaskStatus> Wait() { return Engine().WaitFor(this); }
 
+  void Cancel() { cancellation_.Cancel(); }
+
  private:
   struct State {
     std::vector<Result<TaskStatus>> results;
@@ -446,6 +448,12 @@ Result<TaskStatus> SequentialCoroScheduler::WaitTaskGroup(TaskGroupHandle& handl
     return Status::Invalid("SequentialCoroScheduler: null TaskGroupHandle");
   }
   return handle.handle->Wait();
+}
+
+void SequentialCoroScheduler::CancelTaskGroup(const TaskGroupHandle& handle) const {
+  if (handle.handle != nullptr) {
+    handle.handle->Cancel();
+  }
 }
 
 Result<TaskStatus> SequentialCoroScheduler::ScheduleAndWait(

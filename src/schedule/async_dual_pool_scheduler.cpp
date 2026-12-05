@@ -197,7 +197,8 @@ AsyncDualPoolScheduler::TaskGroupHandle AsyncDualPoolScheduler::ScheduleTaskGrou
           })
           .semi();
 
-  return TaskGroupHandle{std::move(group_future), std::move(statuses_shared)};
+  return TaskGroupHandle{std::move(group_future), std::move(statuses_shared),
+                         std::move(cancellation)};
 }
 
 Result<TaskStatus> AsyncDualPoolScheduler::WaitTaskGroup(TaskGroupHandle& handle) const {
@@ -205,6 +206,12 @@ Result<TaskStatus> AsyncDualPoolScheduler::WaitTaskGroup(TaskGroupHandle& handle
     return std::move(handle.future).get();
   } catch (const std::exception& e) {
     return Status::UnknownError("AsyncDualPoolScheduler: ", e.what());
+  }
+}
+
+void AsyncDualPoolScheduler::CancelTaskGroup(const TaskGroupHandle& handle) const {
+  if (handle.cancellation != nullptr) {
+    handle.cancellation->Cancel();
   }
 }
 

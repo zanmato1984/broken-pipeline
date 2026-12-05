@@ -51,6 +51,7 @@ Optional schedule runtime (Apache Arrow + Folly, re-exporting Arrow traits):
 - `include/broken_pipeline/schedule/async_dual_pool_scheduler.h`
 - `include/broken_pipeline/schedule/parallel_coro_scheduler.h`
 - `include/broken_pipeline/schedule/sequential_coro_scheduler.h`
+- `include/broken_pipeline/schedule/run_pipeline.h` (`RunPipeline`, for any of the four)
 - `include/broken_pipeline/schedule/detail/*`: the resumer/awaiter pairs the schedulers
   use (`CallbackResumer` with `ConditionalAwaiter` or `FutureAwaiter`, `CoroResumer` with
   `CoroAwaiter`, `SingleThreadResumer` with `SingleThreadAwaiter`)
@@ -324,6 +325,10 @@ Multiple channels in one pipelinexe:
   feed the pipe while another has output pending in it (after `SOURCE_PIPE_HAS_MORE`,
   `BLOCKED`, `PIPE_YIELD` or `PIPE_YIELD_BACK`), and the pipe is drained once per lane,
   after all of its inputs are exhausted.
+- A pipe after a pipe with an implicit source runs in several pipelinexes (the
+  implicit source's channel continues with it). It is drained only in the last of them,
+  once every channel feeding it has finished; `Pipelinexe::Drains(channel, position)`
+  says where.
 
 Compilation:
 - `bp::Compile(pipeline, dop)` in `include/broken_pipeline/pipeline_exec.h` produces
@@ -339,8 +344,9 @@ Compilation:
   channels share that pipe, the implicit source is read only after all of them are done.
 - `bp::Compile` rejects pipelines it cannot run, throwing `std::invalid_argument` with the
   pipeline's name: a dop of 0; a null sink, source or pipe; a source that feeds more than
-  one channel (each channel needs its own source); a pipe that appears twice in one
-  channel; and channels that share a pipe but continue differently after it.
+  one channel (each channel needs its own source, implicit sources included); a pipe that
+  appears twice in one channel; and channels that share a pipe but continue differently
+  after it.
 
 Lifetime:
 - Pipeline stores raw pointers. Operator instances must outlive the compiled plan and any
@@ -386,6 +392,20 @@ Semantics:
   call unchanged; other task instances then return `TaskStatus::Cancelled()`. The
   schedulers below turn the exception into an error.
 
+Overhead: `benchmarks/step_overhead.cpp` (no dependencies; configure with
+`-DBROKEN_PIPELINE_BUILD_BENCHMARKS=ON`) moves batches from a source through one pipe
+into a sink, each lane on a thread of its own, and reports wall time per batch of a
+lane. On an Apple M4 Max (Release, Apple Clang):
+
+| runtime | dop 1 | dop 4 |
+|---|---|---|
+| `PipeExec` | 19 ns | 21 ns |
+| `PipeExecCoro` | 56 ns | 62 ns |
+
+`PipeExecCoro` resumes two coroutines per step (the stage's and the channel's), which
+costs about three times the state machine's step. Either is small next to an operator
+that does real work on a batch.
+
 Concurrency requirements:
 - A scheduler must not execute the same Task instance concurrently.
 - Different TaskIds within the same TaskGroup may run concurrently. Operator implementations
@@ -399,6 +419,9 @@ PipelineExec only provides building blocks. A host scheduler/executor is respons
 - Scheduling frontend/backend task groups (source frontend before pipelinexes, sink frontend
   after pipelinexes, and backends as IO-readiness tasks typically scheduled ahead).
 - Executing each Pipelinexe PipeExec task group with the desired scheduling policy.
+
+The schedule runtime below does all of this with `bp::schedule::RunPipeline`, which also
+shows the order a host of its own should follow.
 
 ## Schedule runtime (optional)
 
@@ -440,12 +463,21 @@ All four schedulers give a task group the same error semantics:
   failed task would have resumed therefore does not hang the group.
 - Per-step task statuses are recorded only when the caller passes a `statuses` vector;
   otherwise a long-running group keeps no per-step history.
+- `CancelTaskGroup(handle)` cancels a scheduled group from any thread the same way
+  (the group then ends `Cancelled()` unless a task failed); wait for it afterwards.
+
+Running a whole pipeline: `bp::schedule::RunPipeline(scheduler, exec, task_ctx)` (in
+`run_pipeline.h`) works with any of the four schedulers. It starts the sink's backend,
+runs each pipelinexe in turn (its sources' backends started, their frontends run, the
+stage run, the backends waited for), runs the sink's frontends, and waits for the sink's
+backend. It stops at the first group that does not finish, cancels the backends still
+running, waits for them, and returns that group's result.
 
 Minimal usage:
 
 ```cpp
 #include <broken_pipeline/schedule/async_dual_pool_scheduler.h>
-#include <broken_pipeline/schedule/traits.h>
+#include <broken_pipeline/schedule/run_pipeline.h>
 
 struct QueryContext {
   const char* query_name = "demo";
@@ -454,7 +486,11 @@ struct QueryContext {
 QueryContext ctx{};
 bp::schedule::AsyncDualPoolScheduler scheduler(8, 2);
 
-bp::schedule::TaskGroup group = /* from PipelineExec / Pipelinexe */;
+auto exec = bp::schedule::Compile(pipeline, /*dop=*/8);
+auto result = bp::schedule::RunPipeline(scheduler, exec, scheduler.MakeTaskContext(&ctx));
+
+// Or one task group at a time:
+bp::schedule::TaskGroup group = exec.Pipelinexes()[0].PipeExec().TaskGroup();
 auto status = scheduler.ScheduleAndWait(group, &ctx);
 ```
 
@@ -493,6 +529,14 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
+Build and run the core benchmark (no dependencies):
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBROKEN_PIPELINE_BUILD_BENCHMARKS=ON
+cmake --build build
+./build/benchmarks/broken-pipeline-step-overhead
+```
+
 Build and run every test, including the schedule runtime (requires Arrow C++ CMake package,
 Folly, glog, and GoogleTest; `conda/broken-pipeline-dev.yml` provides all of them):
 
@@ -506,9 +550,10 @@ ctest --preset tests
 
 CI (`.github/workflows/ci.yml`) checks formatting with clang-format 17; runs the core
 tests with GCC, with Clang under AddressSanitizer and UndefinedBehaviorSanitizer, and
-with Clang under ThreadSanitizer (the Clang builds with `-Werror`);
-builds `tests/install-consumer` against the installed package; and runs the full suite
-and the system-Arrow example in the conda environment.
+with Clang under ThreadSanitizer, and with Apple Clang on macOS in Release, which also
+runs the benchmark (the Clang builds with `-Werror`); builds `tests/install-consumer`
+against the installed package; and runs the full suite and the system-Arrow example in
+the conda environment.
 
 ## License
 

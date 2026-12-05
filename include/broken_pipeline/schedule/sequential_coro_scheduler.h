@@ -70,6 +70,14 @@ class SequentialCoroScheduler {
   /// @brief Wait for a scheduled TaskGroup to finish and return its final status.
   Result<TaskStatus> WaitTaskGroup(TaskGroupHandle& handle) const;
 
+  /// @brief Cancels a scheduled TaskGroup: no task instance runs another step, and those
+  /// waiting on an awaiter are woken. Each task instance not yet done ends with
+  /// `TaskStatus::Cancelled()`, so the group does too unless one failed. Still wait
+  /// for the group (`WaitTaskGroup`) before releasing what its tasks use. Thread-safe
+  /// (the group stops once a thread drives the engine); cancelling a finished group has
+  /// no effect.
+  void CancelTaskGroup(const TaskGroupHandle& handle) const;
+
   /// @brief Convenience helper to schedule a TaskGroup and wait for completion.
   Result<TaskStatus> ScheduleAndWait(const TaskGroup& group,
                                      const void* context = nullptr,

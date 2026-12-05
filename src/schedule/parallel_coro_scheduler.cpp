@@ -85,11 +85,12 @@ class CoroReadyQueue {
 
 /// State shared by the coroutines of one task group.
 struct GroupRun {
-  GroupRun(Task task, TaskContext task_ctx, std::size_t num_tasks, bool record_statuses)
+  GroupRun(Task task, TaskContext task_ctx, std::size_t num_tasks, bool record_statuses,
+           std::shared_ptr<detail::GroupCancellation> cancellation)
       : task(std::move(task)),
         task_ctx(std::move(task_ctx)),
         queue(num_tasks),
-        cancellation(num_tasks),
+        cancellation(std::move(cancellation)),
         results(num_tasks, TaskStatus::Continue()) {
     task_statuses.reserve(num_tasks);
     for (std::size_t i = 0; i < num_tasks; ++i) {
@@ -101,7 +102,7 @@ struct GroupRun {
   Task task;
   TaskContext task_ctx;
   CoroReadyQueue queue;
-  detail::GroupCancellation cancellation;
+  std::shared_ptr<detail::GroupCancellation> cancellation;
   std::vector<Result<TaskStatus>> results;
   std::vector<std::shared_ptr<std::vector<TaskStatus>>> task_statuses;
 };
@@ -136,7 +137,7 @@ struct TaskCoro {
         run.results[task_id] =
             Status::UnknownError("ParallelCoroScheduler: unknown exception");
       }
-      run.cancellation.Fail(task_id);
+      run.cancellation->Fail(task_id);
     }
 
     GroupRun& run;
@@ -177,24 +178,24 @@ TaskCoro RunTask(GroupRun& run, TaskId task_id) {
     } else if (result->IsBlocked()) {
       auto awaiter = std::dynamic_pointer_cast<detail::CoroAwaiter>(result->GetAwaiter());
       if (awaiter == nullptr) {
-        run.cancellation.Fail(task_id);
+        run.cancellation->Fail(task_id);
         result = Status::Invalid(
             "ParallelCoroScheduler expects awaiter type detail::CoroAwaiter");
         co_return;
       }
-      if (run.cancellation.Park(task_id, [awaiter]() { awaiter->Interrupt(); })) {
+      if (run.cancellation->Park(task_id, [awaiter]() { awaiter->Interrupt(); })) {
         co_await awaiter->Await(schedule);
-        run.cancellation.Unpark(task_id);
+        run.cancellation->Unpark(task_id);
       }
     }
-    if (run.cancellation.IsCancelled()) {
+    if (run.cancellation->IsCancelled()) {
       result = TaskStatus::Cancelled();
       co_return;
     }
 
     result = detail::InvokeTask(run.task, run.task_ctx, task_id);
     if (!result.ok()) {
-      run.cancellation.Fail(task_id);
+      run.cancellation->Fail(task_id);
       co_return;
     }
     if (auto& status_log = run.task_statuses[task_id]; status_log != nullptr) {
@@ -230,7 +231,7 @@ Result<TaskStatus> RunGroup(GroupRun& run, const std::optional<Continuation>& co
   }  // joins the workers
 
   return detail::FinishTaskGroup(run.results, cont, run.task_ctx, run.task_statuses,
-                                 statuses, run.cancellation.FirstFailure());
+                                 statuses, run.cancellation->FirstFailure());
 }
 
 }  // namespace
@@ -258,22 +259,32 @@ ParallelCoroScheduler::TaskGroupHandle ParallelCoroScheduler::ScheduleTaskGroup(
           ? std::shared_ptr<std::vector<TaskStatus>>(statuses, [](auto*) {})
           : std::make_shared<std::vector<TaskStatus>>();
 
+  const auto num_tasks = group.NumTasks();
+  auto cancellation = std::make_shared<detail::GroupCancellation>(num_tasks);
   auto fut = std::async(
       std::launch::async,
-      [task = group.Task(), cont = group.Continuation(), num_tasks = group.NumTasks(),
+      [task = group.Task(), cont = group.Continuation(), num_tasks,
        task_ctx = std::move(task_ctx), statuses = statuses_shared,
-       record = statuses != nullptr]() mutable -> Result<TaskStatus> {
+       record = statuses != nullptr, cancellation]() mutable -> Result<TaskStatus> {
         // Statuses are recorded only on request: a long-running group
         // would otherwise keep every step's status until it finishes.
-        GroupRun run(std::move(task), std::move(task_ctx), num_tasks, record);
+        GroupRun run(std::move(task), std::move(task_ctx), num_tasks, record,
+                     std::move(cancellation));
         return RunGroup(run, cont, statuses.get());
       });
 
-  return TaskGroupHandle{std::move(fut), std::move(statuses_shared)};
+  return TaskGroupHandle{std::move(fut), std::move(statuses_shared),
+                         std::move(cancellation)};
 }
 
 Result<TaskStatus> ParallelCoroScheduler::WaitTaskGroup(TaskGroupHandle& handle) const {
   return handle.future.get();
+}
+
+void ParallelCoroScheduler::CancelTaskGroup(const TaskGroupHandle& handle) const {
+  if (handle.cancellation != nullptr) {
+    handle.cancellation->Cancel();
+  }
 }
 
 Result<TaskStatus> ParallelCoroScheduler::ScheduleAndWait(

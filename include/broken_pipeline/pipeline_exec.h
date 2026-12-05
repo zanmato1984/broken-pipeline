@@ -283,12 +283,13 @@ class PipeExec {
  private:
   PipeExec(std::string name,
            const std::vector<typename Pipeline<Traits>::Channel>& channels,
+           const std::vector<std::vector<bool>>& drains,
            std::vector<std::shared_ptr<SourceOp<Traits>>> implicit_sources,
            SinkOp<Traits>* sink_op, std::size_t dop)
       : name_(std::move(name)),
         dop_(dop),
-        exec_(std::make_shared<Exec>(channels, std::move(implicit_sources), sink_op,
-                                     dop_)) {}
+        exec_(std::make_shared<Exec>(channels, drains, std::move(implicit_sources),
+                                     sink_op, dop_)) {}
 
   friend class Pipelinexe<Traits>;
 
@@ -297,7 +298,7 @@ class PipeExec {
     class Channel {
      public:
       Channel(std::size_t index, const typename Pipeline<Traits>::Channel& channel,
-              SinkOp<Traits>* sink_op, std::size_t dop,
+              const std::vector<bool>& drains, SinkOp<Traits>* sink_op, std::size_t dop,
               detail::SharedPipes<Traits>& shared_pipes, std::atomic_bool& cancelled)
           : index_(index),
             source_(channel.source_op->Source()),
@@ -307,8 +308,11 @@ class PipeExec {
             shared_pipes_(shared_pipes),
             cancelled_(cancelled) {
         for (std::size_t i = 0; i < channel.pipe_ops.size(); ++i) {
-          pipes_[i] = {shared_pipes.Track(index, i, channel.pipe_ops[i]->Pipe()),
-                       channel.pipe_ops[i]->Drain()};
+          // A pipe that also runs in a later stage is drained there (see
+          // `Pipelinexe::Drains`).
+          pipes_[i] = {
+              shared_pipes.Track(index, i, channel.pipe_ops[i]->Pipe()),
+              drains[i] ? channel.pipe_ops[i]->Drain() : PipelineDrain<Traits>{}};
         }
       }
 
@@ -520,6 +524,7 @@ class PipeExec {
     };
 
     Exec(const std::vector<typename Pipeline<Traits>::Channel>& channels,
+         const std::vector<std::vector<bool>>& drains,
          std::vector<std::shared_ptr<SourceOp<Traits>>> implicit_sources,
          SinkOp<Traits>* sink_op, std::size_t dop)
         : implicit_sources_(std::move(implicit_sources)),
@@ -527,8 +532,8 @@ class PipeExec {
           cancelled_(false) {
       channels_.reserve(channels.size());
       for (std::size_t index = 0; index < channels.size(); ++index) {
-        channels_.emplace_back(index, channels[index], sink_op, dop, shared_pipes_,
-                               cancelled_);
+        channels_.emplace_back(index, channels[index], drains[index], sink_op, dop,
+                               shared_pipes_, cancelled_);
       }
       thread_locals_.reserve(dop);
       for (std::size_t i = 0; i < dop; ++i) {
@@ -748,6 +753,15 @@ class CoroStepper {
   handle_type handle_{};
 };
 
+/// @brief One lane's coroutine and the context of its current call. Every lane writes
+/// its own on every step, concurrently, so each gets cache lines of its own (128 bytes
+/// covers the line size, or adjacent-line prefetch pair, of common CPUs).
+template <class T, class Traits>
+struct alignas(128) CoroLane {
+  CoroStepper<T> stepper;
+  const TaskContext<Traits>* task_ctx = nullptr;
+};
+
 }  // namespace detail
 
 /// @brief Coroutine-based variant of `PipeExec`, interchangeable with it.
@@ -774,12 +788,13 @@ class PipeExecCoro {
  private:
   PipeExecCoro(std::string name,
                const std::vector<typename Pipeline<Traits>::Channel>& channels,
+               const std::vector<std::vector<bool>>& drains,
                std::vector<std::shared_ptr<SourceOp<Traits>>> implicit_sources,
                SinkOp<Traits>* sink_op, std::size_t dop)
       : name_(std::move(name)),
         dop_(dop),
-        exec_(std::make_shared<Exec>(channels, std::move(implicit_sources), sink_op,
-                                     dop_)) {}
+        exec_(std::make_shared<Exec>(channels, drains, std::move(implicit_sources),
+                                     sink_op, dop_)) {}
 
   friend class Pipelinexe<Traits>;
 
@@ -788,19 +803,21 @@ class PipeExecCoro {
     class Channel {
      public:
       Channel(std::size_t index, const typename Pipeline<Traits>::Channel& channel,
-              SinkOp<Traits>* sink_op, std::size_t dop,
+              const std::vector<bool>& drains, SinkOp<Traits>* sink_op, std::size_t dop,
               detail::SharedPipes<Traits>& shared_pipes, std::atomic_bool& cancelled)
           : index_(index),
             source_(channel.source_op->Source()),
             pipes_(channel.pipe_ops.size()),
             sink_(sink_op->Sink()),
-            steppers_(dop),
-            task_ctxs_(dop, nullptr),
+            lanes_(dop),
             shared_pipes_(shared_pipes),
             cancelled_(cancelled) {
         for (std::size_t i = 0; i < channel.pipe_ops.size(); ++i) {
-          pipes_[i] = {shared_pipes.Track(index, i, channel.pipe_ops[i]->Pipe()),
-                       channel.pipe_ops[i]->Drain()};
+          // A pipe that also runs in a later stage is drained there (see
+          // `Pipelinexe::Drains`).
+          pipes_[i] = {
+              shared_pipes.Track(index, i, channel.pipe_ops[i]->Pipe()),
+              drains[i] ? channel.pipe_ops[i]->Drain() : PipelineDrain<Traits>{}};
         }
       }
 
@@ -812,19 +829,19 @@ class PipeExecCoro {
 
         // The coroutine reads the context of the *current* call: schedulers may pass a
         // different TaskContext object on every invocation.
-        task_ctxs_[thread_id] = &task_ctx;
-        auto& stepper = steppers_[thread_id];
-        if (!stepper) {
-          stepper = Run(thread_id);
+        auto& lane = lanes_[thread_id];
+        lane.task_ctx = &task_ctx;
+        if (!lane.stepper) {
+          lane.stepper = Run(thread_id);
         }
-        return stepper.Next();
+        return lane.stepper.Next();
       }
 
      private:
       using Stepper = detail::CoroStepper<OpResult<Traits>>;
 
       const TaskContext<Traits>& Ctx(ThreadId thread_id) const {
-        return *task_ctxs_[thread_id];
+        return *lanes_[thread_id].task_ctx;
       }
 
       Stepper Run(ThreadId thread_id) {
@@ -1060,25 +1077,24 @@ class PipeExecCoro {
       std::vector<std::pair<PipelinePipe<Traits>, PipelineDrain<Traits>>> pipes_;
       PipelineSink<Traits> sink_;
 
-      std::vector<Stepper> steppers_;
-      std::vector<const TaskContext<Traits>*> task_ctxs_;
+      std::vector<detail::CoroLane<OpResult<Traits>, Traits>> lanes_;
 
       detail::SharedPipes<Traits>& shared_pipes_;
       std::atomic_bool& cancelled_;
     };
 
     Exec(const std::vector<typename Pipeline<Traits>::Channel>& channels,
+         const std::vector<std::vector<bool>>& drains,
          std::vector<std::shared_ptr<SourceOp<Traits>>> implicit_sources,
          SinkOp<Traits>* sink_op, std::size_t dop)
         : implicit_sources_(std::move(implicit_sources)),
           shared_pipes_(channels, dop),
-          steppers_(dop),
-          task_ctxs_(dop, nullptr),
+          lanes_(dop),
           cancelled_(false) {
       channels_.reserve(channels.size());
       for (std::size_t index = 0; index < channels.size(); ++index) {
-        channels_.emplace_back(index, channels[index], sink_op, dop, shared_pipes_,
-                               cancelled_);
+        channels_.emplace_back(index, channels[index], drains[index], sink_op, dop,
+                               shared_pipes_, cancelled_);
       }
     }
 
@@ -1091,12 +1107,12 @@ class PipeExecCoro {
       }
       detail::CancelUnlessDismissed cancel_on_exception{cancelled_};
       const ThreadId thread_id = static_cast<ThreadId>(task_id);
-      task_ctxs_[thread_id] = &task_ctx;
-      auto& stepper = steppers_[thread_id];
-      if (!stepper) {
-        stepper = Run(thread_id);
+      auto& lane = lanes_[thread_id];
+      lane.task_ctx = &task_ctx;
+      if (!lane.stepper) {
+        lane.stepper = Run(thread_id);
       }
-      auto result = stepper.Next();
+      auto result = lane.stepper.Next();
       cancel_on_exception.dismissed = true;
       return result;
     }
@@ -1105,13 +1121,15 @@ class PipeExecCoro {
     using Stepper = detail::CoroStepper<Result<Traits, TaskStatus>>;
 
     const TaskContext<Traits>& Ctx(ThreadId thread_id) const {
-      return *task_ctxs_[thread_id];
+      return *lanes_[thread_id].task_ctx;
     }
 
     Stepper Run(ThreadId thread_id) {
       std::vector<bool> finished(channels_.size(), false);
       std::vector<std::shared_ptr<Resumer>> resumers(channels_.size());
       std::optional<std::size_t> yielded_channel;
+      // Reused across turns, so a turn that does not block allocates nothing.
+      std::vector<std::shared_ptr<Resumer>> blocked_resumers;
 
       while (true) {
         if (cancelled_.load()) {
@@ -1121,8 +1139,7 @@ class PipeExecCoro {
 
         bool all_finished = true;
         bool all_unfinished_blocked = true;
-        std::vector<std::shared_ptr<Resumer>> blocked_resumers;
-        blocked_resumers.reserve(channels_.size());
+        blocked_resumers.clear();
         std::optional<Result<Traits, TaskStatus>> turn_status;
 
         // Resume the channel whose operator yielded before any other channel.
@@ -1226,8 +1243,7 @@ class PipeExecCoro {
     std::vector<std::shared_ptr<SourceOp<Traits>>> implicit_sources_;
     detail::SharedPipes<Traits> shared_pipes_;
     std::vector<Channel> channels_;
-    std::vector<Stepper> steppers_;
-    std::vector<const TaskContext<Traits>*> task_ctxs_;
+    std::vector<detail::CoroLane<Result<Traits, TaskStatus>, Traits>> lanes_;
 
     std::atomic_bool cancelled_;
   };
@@ -1252,6 +1268,8 @@ class PipelineCompiler;
 ///   union-all-like fan-in operators.
 /// - A pipelinexe shares ownership of the implicit sources returned from
 ///   `PipeOp::ImplicitSource()` with the runtimes (and task groups) made from it.
+/// - The pipes after a pipe whose implicit source roots a later pipelinexe run in both.
+///   Such a pipe is drained only in the last pipelinexe it runs in (see `Drains`).
 ///
 /// Pipelinexes are executed in sequence order by the host.
 template <PipelineBreaker Traits>
@@ -1270,6 +1288,13 @@ class Pipelinexe {
     return implicit_sources_keepalive_.size();
   }
 
+  /// @brief Whether this pipelinexe drains the pipe at `position` of channel `channel`
+  /// (if the pipe has a drain). A pipe that also runs in a later pipelinexe is drained
+  /// there instead, once all of its input has arrived.
+  bool Drains(std::size_t channel, std::size_t position) const {
+    return drains_.at(channel).at(position);
+  }
+
   /// @brief Returns source-provided frontend/backend task groups for each channel source.
   std::vector<SourceExec<Traits>> SourceExecs() const {
     std::vector<SourceExec<Traits>> source_execs;
@@ -1286,22 +1311,24 @@ class Pipelinexe {
 
   /// @brief Returns the reference runtime that runs this pipelinexe.
   bp::PipeExec<Traits> PipeExec() const {
-    return bp::PipeExec<Traits>(name_, channels_, implicit_sources_keepalive_, sink_op_,
-                                dop_);
+    return bp::PipeExec<Traits>(name_, channels_, drains_, implicit_sources_keepalive_,
+                                sink_op_, dop_);
   }
 
   /// @brief Returns the coroutine-based runtime that runs this pipelinexe.
   bp::PipeExecCoro<Traits> PipeExecCoro() const {
-    return bp::PipeExecCoro<Traits>(name_, channels_, implicit_sources_keepalive_,
-                                    sink_op_, dop_);
+    return bp::PipeExecCoro<Traits>(name_, channels_, drains_,
+                                    implicit_sources_keepalive_, sink_op_, dop_);
   }
 
  private:
   Pipelinexe(std::string name, std::vector<typename Pipeline<Traits>::Channel> channels,
+             std::vector<std::vector<bool>> drains,
              std::vector<std::shared_ptr<SourceOp<Traits>>> implicit_sources_keepalive,
              SinkOp<Traits>* sink_op, std::size_t dop)
       : name_(std::move(name)),
         channels_(std::move(channels)),
+        drains_(std::move(drains)),
         implicit_sources_keepalive_(std::move(implicit_sources_keepalive)),
         sink_op_(sink_op),
         dop_(dop) {}
@@ -1310,6 +1337,8 @@ class Pipelinexe {
 
   std::string name_;
   std::vector<typename Pipeline<Traits>::Channel> channels_;
+  /// Per channel and pipe position: whether this pipelinexe drains the pipe.
+  std::vector<std::vector<bool>> drains_;
   std::vector<std::shared_ptr<SourceOp<Traits>>> implicit_sources_keepalive_;
   SinkOp<Traits>* sink_op_;
   std::size_t dop_;
@@ -1464,6 +1493,10 @@ class PipelineCompiler {
           std::optional<std::size_t> target;
           if (auto owned = pipes[position]->ImplicitSource(); owned) {
             std::shared_ptr<SourceOp<Traits>> implicit_source(std::move(owned));
+            if (!sources.insert(implicit_source.get()).second) {
+              Fail("source '" + implicit_source->Name() +
+                   "' feeds more than one channel; every channel needs its own source");
+            }
             typename Pipeline<Traits>::Channel derived{
                 implicit_source.get(),
                 std::vector<PipeOp<Traits>*>(pipes.begin() + position + 1, pipes.end())};
@@ -1505,24 +1538,41 @@ class PipelineCompiler {
   }
 
   std::vector<Pipelinexe<Traits>> BuildPipelinexes() {
-    std::map<std::size_t, std::pair<std::vector<std::shared_ptr<SourceOp<Traits>>>,
-                                    std::vector<typename Pipeline<Traits>::Channel>>>
-        stages;
+    // A pipe that runs in several stages is drained in the last of them: draining it
+    // earlier would end its stream while more input is still to come.
+    std::unordered_map<PipeOp<Traits>*, std::size_t> last_stage;
+    for (const auto& compiled : channels_) {
+      for (auto* pipe : compiled.channel.pipe_ops) {
+        auto& last = last_stage[pipe];
+        last = std::max(last, compiled.stage);
+      }
+    }
+
+    struct Stage {
+      std::vector<std::shared_ptr<SourceOp<Traits>>> implicit_sources;
+      std::vector<typename Pipeline<Traits>::Channel> channels;
+      std::vector<std::vector<bool>> drains;
+    };
+    std::map<std::size_t, Stage> stages;
     for (auto& compiled : channels_) {
       auto& stage = stages[compiled.stage];
       if (compiled.implicit_source != nullptr) {
-        stage.first.push_back(std::move(compiled.implicit_source));
+        stage.implicit_sources.push_back(std::move(compiled.implicit_source));
       }
-      stage.second.push_back(std::move(compiled.channel));
+      auto& drains = stage.drains.emplace_back();
+      for (auto* pipe : compiled.channel.pipe_ops) {
+        drains.push_back(last_stage[pipe] == compiled.stage);
+      }
+      stage.channels.push_back(std::move(compiled.channel));
     }
 
     std::vector<Pipelinexe<Traits>> pipelinexes;
     pipelinexes.reserve(stages.size());
     for (auto& [id, stage] : stages) {
       auto name = "pipelinexe" + std::to_string(id) + "(" + pipeline_.Name() + ")";
-      pipelinexes.push_back(Pipelinexe<Traits>(std::move(name), std::move(stage.second),
-                                               std::move(stage.first), pipeline_.Sink(),
-                                               dop_));
+      pipelinexes.push_back(Pipelinexe<Traits>(
+          std::move(name), std::move(stage.channels), std::move(stage.drains),
+          std::move(stage.implicit_sources), pipeline_.Sink(), dop_));
     }
     return pipelinexes;
   }
@@ -1547,11 +1597,14 @@ class PipelineCompiler {
 ///
 /// Channels may share pipes (fan-in): the runtimes keep each lane's calls into a shared
 /// pipe well-formed and drain it once, after all of its inputs (see
-/// `detail::SharedPipes`).
+/// `detail::SharedPipes`). The pipes after a pipe with an implicit source run in more
+/// than one pipelinexe; each is drained only in the last of them
+/// (`Pipelinexe::Drains`).
 ///
 /// @throws std::invalid_argument if `dop` is 0; if the sink, a source or a pipe is
-/// null; if one source operator feeds more than one channel; if a pipe appears twice in
-/// one channel; or if channels sharing a pipe continue with different pipes after it.
+/// null; if one source operator feeds more than one channel (implicit sources
+/// included); if a pipe appears twice in one channel; or if channels sharing a pipe
+/// continue with different pipes after it.
 template <PipelineBreaker Traits>
 PipelineExec<Traits> Compile(const Pipeline<Traits>& pipeline, std::size_t dop) {
   return detail::PipelineCompiler<Traits>(pipeline, dop).Compile();

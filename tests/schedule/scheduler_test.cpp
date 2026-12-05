@@ -17,6 +17,7 @@
 #include <broken_pipeline/schedule/async_dual_pool_scheduler.h>
 #include <broken_pipeline/schedule/naive_parallel_scheduler.h>
 #include <broken_pipeline/schedule/parallel_coro_scheduler.h>
+#include <broken_pipeline/schedule/run_pipeline.h>
 #include <broken_pipeline/schedule/sequential_coro_scheduler.h>
 
 #include <arrow/record_batch.h>
@@ -37,6 +38,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <unordered_set>
@@ -787,6 +789,11 @@ class TwiceAndCountPipe final : public PipeOp {
 class BackpressureSumSink final : public SinkOp {
  public:
   explicit BackpressureSumSink(std::size_t dop) : counts_(dop, 0) {}
+  ~BackpressureSumSink() override {
+    for (auto& releaser : releasers_) {
+      releaser.join();
+    }
+  }
   PipelineSink Sink() override {
     return [this](const TaskContext& task_ctx, ThreadId lane,
                   std::optional<Batch> input) -> OpResult {
@@ -796,10 +803,13 @@ class BackpressureSumSink final : public SinkOp {
       rows += (*input)->num_rows();
       if (++counts_[lane] % 7 == 0) {
         ARROW_ASSIGN_OR_RAISE(auto resumer, task_ctx.resumer_factory());
-        std::thread([resumer] {
-          std::this_thread::sleep_for(std::chrono::milliseconds(1));
-          resumer->Resume();
-        }).detach();
+        {
+          std::lock_guard<std::mutex> lock(releasers_mutex_);
+          releasers_.emplace_back([resumer] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            resumer->Resume();
+          });
+        }
         return OpOutput::Blocked(std::move(resumer));
       }
       return OpOutput::PipeSinkNeedsMore();
@@ -810,6 +820,8 @@ class BackpressureSumSink final : public SinkOp {
 
  private:
   std::vector<int64_t> counts_;
+  std::mutex releasers_mutex_;
+  std::vector<std::thread> releasers_;
 };
 
 // Several lanes, two channels fanning into one pipe, backpressure, and a drain.
@@ -830,6 +842,231 @@ TYPED_TEST(ScheduleTest, CompiledPipelineWithASharedPipeRunsOnEveryLane) {
   // Per lane: every row twice from each channel, plus one drained row per input.
   constexpr int64_t kPerLane = 2 * 2 * (kN * (kN + 1) / 2) + 2 * kN;
   EXPECT_EQ(sink.rows.load(), static_cast<int64_t>(kDop) * kPerLane);
+}
+
+// --- Cancelling a group, and running a whole pipeline -------------------------------
+
+TYPED_TEST(ScheduleTest, CancelStopsARunningGroup) {
+  constexpr std::size_t kNumTasks = 4;
+  std::atomic<std::size_t> blocked = 0;
+  std::atomic<std::size_t> steps = 0;
+  // Even task instances block on a resumer that is never resumed; odd ones never end.
+  Task task("Endless",
+            [&](const TaskContext& task_ctx, TaskId task_id) -> Result<TaskStatus> {
+              if (task_id % 2 == 0) {
+                ARROW_ASSIGN_OR_RAISE(auto resumer, task_ctx.resumer_factory());
+                ARROW_ASSIGN_OR_RAISE(auto awaiter, task_ctx.awaiter_factory({resumer}));
+                ++blocked;
+                return TaskStatus::Blocked(std::move(awaiter));
+              }
+              ++steps;
+              std::this_thread::yield();
+              return TaskStatus::Continue();
+            });
+  TaskGroup group("Endless", std::move(task), kNumTasks);
+
+  TypeParam holder;
+  auto handle =
+      holder.scheduler.ScheduleTaskGroup(group, holder.scheduler.MakeTaskContext());
+  // Cancels from another thread: a SequentialCoroScheduler group runs only while this
+  // thread waits.
+  std::thread canceller([&] {
+    while (blocked < kNumTasks / 2 || steps < 100) {
+      std::this_thread::yield();
+    }
+    holder.scheduler.CancelTaskGroup(handle);
+  });
+  auto result = holder.scheduler.WaitTaskGroup(handle);
+  canceller.join();
+  ASSERT_OK(result);
+  EXPECT_TRUE(result->IsCancelled()) << result->ToString();
+}
+
+TYPED_TEST(ScheduleTest, CancellingAFinishedGroupChangesNothing) {
+  Task task("Done", [](const TaskContext&, TaskId) -> Result<TaskStatus> {
+    return TaskStatus::Finished();
+  });
+  TaskGroup group("Done", std::move(task), 2);
+  TypeParam holder;
+  auto handle =
+      holder.scheduler.ScheduleTaskGroup(group, holder.scheduler.MakeTaskContext());
+  auto result = holder.scheduler.WaitTaskGroup(handle);
+  holder.scheduler.CancelTaskGroup(handle);
+  ASSERT_OK(result);
+  EXPECT_TRUE(result->IsFinished()) << result->ToString();
+}
+
+/// Entries added from any thread.
+class SharedLog {
+ public:
+  void Add(std::string entry) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_.push_back(std::move(entry));
+  }
+  std::vector<std::string> Entries() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return entries_;
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  std::vector<std::string> entries_;
+};
+
+/// A one-task group that adds `entry` to `log`; with `block`, it then blocks on a
+/// resumer nothing resumes, so it ends only when cancelled.
+TaskGroup LoggingGroup(const std::string& entry, SharedLog& log, bool block = false) {
+  Task task(
+      entry,
+      [entry, &log, block](const TaskContext& task_ctx, TaskId) -> Result<TaskStatus> {
+        log.Add(entry);
+        if (!block) {
+          return TaskStatus::Finished();
+        }
+        ARROW_ASSIGN_OR_RAISE(auto resumer, task_ctx.resumer_factory());
+        ARROW_ASSIGN_OR_RAISE(auto awaiter, task_ctx.awaiter_factory({resumer}));
+        return TaskStatus::Blocked(std::move(awaiter));
+      });
+  return TaskGroup("Log", std::move(task), 1);
+}
+
+/// Emits batches of `rows` rows once across all lanes, after logging its name on its
+/// first call; fails if `rows` starts with -1. Its frontend and backend log themselves.
+class LoggedSource final : public SourceOp {
+ public:
+  LoggedSource(std::string name, std::vector<int64_t> rows, SharedLog& log)
+      : name_(std::move(name)), rows_(std::move(rows)), log_(log) {}
+  PipelineSource Source() override {
+    return [this](const TaskContext&, ThreadId) -> OpResult {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!std::exchange(started_, true)) {
+        log_.Add(name_);
+      }
+      if (!rows_.empty() && rows_.front() == -1) {
+        return Status::UnknownError(name_, " failed");
+      }
+      if (rows_.empty()) {
+        return OpOutput::Finished();
+      }
+      const auto num_rows = rows_.back();
+      rows_.pop_back();
+      return OpOutput::SourcePipeHasMore(Rows(num_rows));
+    };
+  }
+  std::vector<TaskGroup> Frontend() override {
+    return {LoggingGroup(name_ + " frontend", log_)};
+  }
+  std::optional<TaskGroup> Backend() override {
+    return LoggingGroup(name_ + " backend", log_);
+  }
+
+ private:
+  std::string name_;
+  std::mutex mutex_;
+  std::vector<int64_t> rows_;
+  bool started_ = false;
+  SharedLog& log_;
+};
+
+/// Passes batches through; its implicit source roots a second pipelinexe.
+class LoggedJoin final : public PipeOp {
+ public:
+  explicit LoggedJoin(SharedLog& log) : log_(log) {}
+  PipelinePipe Pipe() override {
+    return [](const TaskContext&, ThreadId, std::optional<Batch> input) -> OpResult {
+      if (input.has_value()) {
+        return OpOutput::PipeEven(std::move(*input));
+      }
+      return OpOutput::PipeSinkNeedsMore();
+    };
+  }
+  std::unique_ptr<SourceOp> ImplicitSource() override {
+    return std::make_unique<LoggedSource>("implicit", std::vector<int64_t>{100}, log_);
+  }
+
+ private:
+  SharedLog& log_;
+};
+
+/// Sums rows; its frontend logs the sum it sees, its backend logs itself (and, with
+/// `blocking_backend`, then runs until cancelled).
+class LoggedSum final : public SinkOp {
+ public:
+  LoggedSum(SharedLog& log, bool blocking_backend)
+      : log_(log), blocking_backend_(blocking_backend) {}
+  PipelineSink Sink() override {
+    return [this](const TaskContext&, ThreadId, std::optional<Batch> input) -> OpResult {
+      if (input.has_value()) {
+        rows_ += (*input)->num_rows();
+      }
+      return OpOutput::PipeSinkNeedsMore();
+    };
+  }
+  std::vector<TaskGroup> Frontend() override {
+    Task task("SinkFrontend", [this](const TaskContext&, TaskId) -> Result<TaskStatus> {
+      log_.Add("sink frontend rows=" + std::to_string(rows_.load()));
+      return TaskStatus::Finished();
+    });
+    return {TaskGroup("SinkFrontend", std::move(task), 1)};
+  }
+  std::optional<TaskGroup> Backend() override {
+    return LoggingGroup("sink backend", log_, blocking_backend_);
+  }
+
+ private:
+  SharedLog& log_;
+  bool blocking_backend_;
+  std::atomic<int64_t> rows_ = 0;
+};
+
+TYPED_TEST(ScheduleTest, RunPipelineRunsEveryGroupInOrder) {
+  SharedLog log;
+  LoggedSource source("source", {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, log);
+  LoggedJoin join(log);
+  LoggedSum sink(log, /*blocking_backend=*/false);
+  Pipeline pipeline("Logged", {{&source, {&join}}}, &sink);
+  auto exec = Compile(pipeline, 2);
+  ASSERT_EQ(exec.Pipelinexes().size(), 2u);
+
+  TypeParam holder;
+  auto result = RunPipeline(holder.scheduler, exec, holder.scheduler.MakeTaskContext());
+  ASSERT_OK(result);
+  ASSERT_TRUE(result->IsFinished()) << result->ToString();
+
+  // Backends run alongside; everything else is strictly ordered.
+  const auto entries = log.Entries();
+  std::vector<std::string> ordered;
+  for (const auto& entry : entries) {
+    if (!entry.ends_with("backend")) {
+      ordered.push_back(entry);
+    }
+  }
+  EXPECT_EQ(ordered,
+            (std::vector<std::string>{"source frontend", "source", "implicit frontend",
+                                      "implicit", "sink frontend rows=155"}));
+  for (const auto* backend : {"source backend", "implicit backend", "sink backend"}) {
+    EXPECT_EQ(std::count(entries.begin(), entries.end(), backend), 1) << backend;
+  }
+}
+
+// The sink's backend runs until cancelled: RunPipeline must cancel it once the source
+// fails, or it never returns.
+TYPED_TEST(ScheduleTest, RunPipelineStopsAtTheFirstFailureAndCancelsBackends) {
+  SharedLog log;
+  LoggedSource source("source", {-1}, log);
+  LoggedJoin join(log);
+  LoggedSum sink(log, /*blocking_backend=*/true);
+  Pipeline pipeline("Logged", {{&source, {&join}}}, &sink);
+  auto exec = Compile(pipeline, 2);
+
+  TypeParam holder;
+  auto result = RunPipeline(holder.scheduler, exec, holder.scheduler.MakeTaskContext());
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.status().message(), "source failed");
+  for (const auto& entry : log.Entries()) {
+    EXPECT_FALSE(entry.starts_with("implicit")) << entry;
+    EXPECT_FALSE(entry.starts_with("sink frontend")) << entry;
+  }
 }
 
 }  // namespace bp::schedule::test

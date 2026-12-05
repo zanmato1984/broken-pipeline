@@ -1,9 +1,9 @@
 # Changelog
 
-All notable changes to this project are recorded here. No version has been tagged
-yet.
+All notable changes to this project are recorded here. It starts after v0.1.1; the
+earlier tags predate it.
 
-## Unreleased
+## 0.2.0 (unreleased)
 
 ### Fixed
 
@@ -34,6 +34,14 @@ yet.
   channel, and input after a drain. Both runtimes now keep the pipe's per-lane
   contract.
 - An operator exception now cancels the plan, so sibling task instances stop.
+- A pipe that follows a pipe with an implicit source runs in two pipelinexes and was
+  drained in both: the first drain came before the implicit source's channel had fed
+  it. It is now drained only in the last pipelinexe it runs in
+  (`Pipelinexe::Drains`).
+- Two pipes returning the same implicit source made it feed two channels; `Compile`
+  now rejects that like any other shared source.
+- `PipeExecCoro` lanes wrote to shared cache lines on every step, and every turn
+  allocated. Per batch at dop 4 (M4 Max): 147 ns before, 62 ns now.
 
 ### Changed
 
@@ -49,6 +57,13 @@ yet.
 
 ### Added
 
+- `bp::schedule::RunPipeline` runs a compiled pipeline's task groups in protocol
+  order on any of the four schedulers, and cancels running backends when a group
+  fails. The Arrow example uses it.
+- `CancelTaskGroup` on every scheduler, and a `bp::schedule::PipelineExec` alias.
+- A dependency-free benchmark of both runtimes' per-batch overhead
+  (`-DBROKEN_PIPELINE_BUILD_BENCHMARKS=ON`), and a macOS CI job (Apple Clang, release)
+  that runs it.
 - Default `Frontend`, `Backend`, `Drain` and `ImplicitSource` implementations for
   operators that need none.
 - Core tests that need only GoogleTest (both runtimes, step-by-step parity, shared

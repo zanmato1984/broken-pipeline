@@ -118,11 +118,18 @@ NaiveParallelScheduler::TaskGroupHandle NaiveParallelScheduler::ScheduleTaskGrou
                                        statuses.get(), cancellation->FirstFailure());
       });
 
-  return TaskGroupHandle{std::move(fut), std::move(statuses_shared)};
+  return TaskGroupHandle{std::move(fut), std::move(statuses_shared),
+                         std::move(cancellation)};
 }
 
 Result<TaskStatus> NaiveParallelScheduler::WaitTaskGroup(TaskGroupHandle& handle) const {
   return handle.future.get();
+}
+
+void NaiveParallelScheduler::CancelTaskGroup(const TaskGroupHandle& handle) const {
+  if (handle.cancellation != nullptr) {
+    handle.cancellation->Cancel();
+  }
 }
 
 Result<TaskStatus> NaiveParallelScheduler::ScheduleAndWait(
