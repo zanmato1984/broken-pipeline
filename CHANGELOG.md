@@ -42,6 +42,16 @@ earlier tags predate it.
   now rejects that like any other shared source.
 - `PipeExecCoro` lanes wrote to shared cache lines on every step, and every turn
   allocated. Per batch at dop 4 (M4 Max): 147 ns before, 62 ns now.
+- A resumer kept a callback for every awaiter it was ever handed until it fired. One
+  that stayed pending while its lane blocked again and again (a union whose other
+  input is slow) grew without bound: 2 million callbacks and 190 MB after 2 million
+  blocks. Callbacks of awaiters that are gone are now dropped.
+- Destroying a `NaiveParallelScheduler` or `ParallelCoroScheduler` handle without
+  waiting blocked forever if the group was blocked; an `AsyncDualPoolScheduler`
+  handle left the group running. Every scheduler now cancels the group.
+- `AsyncDualPoolScheduler` sent every step through a Folly executor's queue. Up to 16
+  `Continue` steps now run in place. Per batch through `RunPipeline` at dop 4 (M4
+  Max): 1557 ns before, 135 ns now.
 
 ### Changed
 
@@ -59,9 +69,12 @@ earlier tags predate it.
 
 - `bp::schedule::RunPipeline` runs a compiled pipeline's task groups in protocol
   order on any of the four schedulers. A backend that fails cancels the group running
-  at the time (which may be waiting for its data); a `CancellationToken` stops a run
-  from another thread; backends still running are cancelled and waited for before it
+  at the time (which may be waiting for its data), and its error is what the run
+  returns; a `CancellationToken`, which several runs may share, stops runs from
+  another thread; backends still running are cancelled and waited for before it
   returns. The Arrow example uses it.
+- `benchmarks/scheduler_overhead.cpp`: each scheduler's cost per batch through
+  `RunPipeline`.
 - `CancelTaskGroup` on every scheduler, and a `bp::schedule::PipelineExec` alias.
 - A randomized contract test of both runtimes: random pipelines whose operators check
   their per-lane contract on every call.

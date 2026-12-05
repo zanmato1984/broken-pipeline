@@ -21,15 +21,13 @@ See [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 ## Non-goals
 
-- Scheduler, thread pool, or async runtime implementation
-- Concrete operators
-- A ready-to-run engine loop that orchestrates task groups
+- Concrete operators.
+- A scheduler, thread pool, async runtime or engine loop in the core, which stays
+  scheduler-agnostic. (The optional `broken_pipeline::schedule` library, documented
+  below, provides Arrow-based schedulers and `RunPipeline` for hosts that want them.)
 - Early termination: a pipe or sink cannot end the stream for its upstream (as a
-  `LIMIT` would); `FINISHED` from a pipe or sink is a protocol violation
-
-Note: the core library stays scheduler-agnostic, but the optional
-`broken_pipeline::schedule` runtime (documented below) provides ready-to-use
-Arrow-based schedulers for host applications that want one.
+  `LIMIT` would); `FINISHED` from a pipe or sink is a protocol violation. A host can
+  stop a whole run instead (`CancellationToken`).
 
 ## Public API and layout
 
@@ -232,7 +230,8 @@ OpOutput codes:
   yield-required long synchronous step has completed and it should be scheduled back to a
   CPU-oriented pool.
 - `FINISHED(optional batch)`: end-of-stream; may carry a final output batch.
-- `CANCELLED`: cancellation marker used by the reference runtime.
+- `CANCELLED`: reported by the runtimes once a plan is cancelled. Operators never
+  return it: that is a protocol violation.
 
 Typical uses for `PIPE_YIELD`:
 - Operators can use `PIPE_YIELD` as a cooperative scheduling point before a long synchronous
@@ -438,10 +437,12 @@ What it provides:
   `bp::schedule::Result<T>`).
 - Scheduler primitives: the resumer/awaiter pairs under `detail/` (see Public API and
   layout). Resumers hold their awaiters weakly, so a resumer that never fires leaks
-  nothing.
+  nothing, and drop the callbacks of awaiters that are gone, so one that stays pending
+  while its lane blocks again and again keeps only a handful.
 - Scheduler implementations:
   - `AsyncDualPoolScheduler`: Folly-based dual CPU/IO pools; routes work using
-    `TaskHint::Type::IO` and honors `TaskStatus::Yield` as an IO handoff point.
+    `TaskHint::Type::IO` and honors `TaskStatus::Yield` as an IO handoff point. Up to
+    16 `Continue` steps run in place before a task goes back through the queue.
   - `NaiveParallelScheduler`: a minimal `std::async` scheduler intended for tests and
     reference usage.
   - `ParallelCoroScheduler`: runs each task as a coroutine, cooperatively, on a worker pool
@@ -449,8 +450,7 @@ What it provides:
   - `SequentialCoroScheduler`: runs one task instance at a time, as coroutines, on no
     thread of its own. All its task groups share one process-wide engine, driven by
     whichever thread is waiting in `WaitTaskGroup()`; task instances interleave
-    round-robin. Useful for tests and debugging. Dropping a handle without waiting
-    cancels its group and waits until no thread is running its coroutines.
+    round-robin. Useful for tests and debugging.
 
 All four schedulers give a task group the same error semantics:
 - The result is the error of the first task to fail (steps already running when the
@@ -465,6 +465,10 @@ All four schedulers give a task group the same error semantics:
   otherwise a long-running group keeps no per-step history.
 - `CancelTaskGroup(handle)` cancels a scheduled group from any thread the same way
   (the group then ends `Cancelled()` unless a task failed); wait for it afterwards.
+- Destroying a handle without waiting for it cancels its group. With
+  `NaiveParallelScheduler`, `ParallelCoroScheduler` and `SequentialCoroScheduler` the
+  destructor then waits until no thread runs the group's tasks; with
+  `AsyncDualPoolScheduler` it returns at once and the group ends on the executors.
 
 Running a whole pipeline: `bp::schedule::RunPipeline(scheduler, exec, task_ctx)` (in
 `run_pipeline.h`) works with any of the four schedulers. It starts the sink's backend,
@@ -472,12 +476,37 @@ runs each pipelinexe in turn (its sources' backends started, their frontends run
 stage run, the backends waited for), runs the sink's frontends, and waits for the sink's
 backend. It stops at the first group that does not finish and returns its result. A
 backend that fails while another group runs (for example a stage blocked on the data
-that backend was to fetch) cancels that group, and the backend's error is returned;
-each backend is waited for by a thread of its own so that this happens at once. A
-`CancellationToken` passed as the last argument stops the run from another thread (a
-query abort, a satisfied `LIMIT`): the run returns `Cancelled()`. In every case the
-backends still running are cancelled and waited for before `RunPipeline` returns, and
-an exception thrown by an operator hook it calls becomes an error.
+that backend was to fetch) cancels that group, and the backend's error is returned,
+not the `Cancelled()` of a group the run cancelled because of it; each backend is
+waited for by a thread of its own so that this happens at once. A `CancellationToken`
+passed as the last argument stops the run from another thread (a query abort, a
+satisfied `LIMIT`): the run returns `Cancelled()`. Several runs may share a token (the
+pipelines on both sides of a join, each run on its own thread); cancelling it stops
+all of them. In every case the backends still running are cancelled and waited for
+before `RunPipeline` returns, and an exception thrown by an operator hook it calls
+becomes an error.
+
+Every backend must end on its own (finish or fail) once its work is done:
+`RunPipeline` waits for each one, so a backend that runs until it is cancelled (an IO
+service, say) keeps a successful run from returning.
+
+Overhead: `benchmarks/scheduler_overhead.cpp` (configure with both
+`-DBROKEN_PIPELINE_BUILD_SCHEDULE=ON` and `-DBROKEN_PIPELINE_BUILD_BENCHMARKS=ON`) runs
+a source, one pipe and a sink at dop 4 with `RunPipeline` on each scheduler, and
+reports wall time per batch of a lane. That includes the runtime's own ~21 ns (see
+`PipeExec` above). On an Apple M4 Max (Release, Apple Clang):
+
+| scheduler | ns per batch |
+|---|---|
+| `AsyncDualPoolScheduler` | 135 |
+| `NaiveParallelScheduler` | 50 |
+| `ParallelCoroScheduler` | 66 |
+| `SequentialCoroScheduler` | 187 |
+
+`NaiveParallelScheduler` gives each lane a thread that steps it in a loop.
+`AsyncDualPoolScheduler` shares its pools between groups and pays for a trip through
+a Folly executor's queue every 16 steps and on every block; `SequentialCoroScheduler`
+runs the four lanes one at a time.
 
 Minimal usage:
 

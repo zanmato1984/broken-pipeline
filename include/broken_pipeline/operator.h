@@ -100,6 +100,10 @@ class OpOutput {
     /// @brief Stream finished; may carry a final output batch.
     FINISHED,
     /// @brief Cancelled (usually due to error in a sibling task).
+    ///
+    /// Reported by the runtimes, never by operators: an operator that returns it breaks
+    /// the protocol (see `Traits::ProtocolError`). To stop a whole run, a host cancels
+    /// it instead (for example with `bp::schedule::CancellationToken`).
     CANCELLED,
   };
 

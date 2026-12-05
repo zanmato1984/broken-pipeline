@@ -21,6 +21,7 @@
 /// The scheduler runs each task instance as a coroutine and cooperatively
 /// schedules them on a fixed-size worker pool.
 
+#include "detail/cancel_on_drop.h"
 #include "detail/coro_awaiter.h"
 #include "detail/coro_resumer.h"
 #include "traits.h"
@@ -57,6 +58,9 @@ class ParallelCoroScheduler {
     std::shared_ptr<std::vector<TaskStatus>> statuses;
     /// Cancels the group, see `CancelTaskGroup`.
     std::shared_ptr<detail::GroupCancellation> cancellation;
+    /// Destroying a handle that was not waited for cancels its group, then waits for
+    /// the group's threads to exit (as `future`'s destructor does).
+    detail::CancelOnDrop cancel_on_drop;
   };
 
   /// @brief Schedule all tasks in a TaskGroup and return a handle for completion.

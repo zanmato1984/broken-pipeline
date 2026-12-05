@@ -51,12 +51,16 @@ Result<std::shared_ptr<FutureAwaiter>> FutureAwaiter::MakeFutureAwaiter(
       return Status::Invalid("FutureAwaiter: unexpected resumer type");
     }
     // Weak: resumers must not keep their awaiter alive (that would be a cycle, leaked
-    // whenever a resumer never fires). Whoever waits on the awaiter owns it.
-    casted->AddCallback([weak = std::weak_ptr<FutureAwaiter>(awaiter)]() {
-      if (auto awaiter = weak.lock()) {
-        awaiter->OnResumed();
-      }
-    });
+    // whenever a resumer never fires). Whoever waits on the awaiter owns it. The
+    // awaiter is also the callback's owner, so the resumer drops the callback once the
+    // awaiter is gone.
+    casted->AddCallback(
+        [weak = std::weak_ptr<FutureAwaiter>(awaiter)]() {
+          if (auto awaiter = weak.lock()) {
+            awaiter->OnResumed();
+          }
+        },
+        awaiter);
   }
 
   return awaiter;

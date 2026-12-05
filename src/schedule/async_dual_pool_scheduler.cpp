@@ -24,6 +24,16 @@
 
 namespace bp::schedule {
 
+namespace {
+
+/// How many consecutive steps a task may run in place, without a trip through an
+/// executor's queue, while each returns `Continue`. A trip per step costs more than a
+/// typical step; a small budget keeps that cost off most steps and still bounds how
+/// long a task holds a worker before others get a turn.
+constexpr int kInlineContinueBudget = 16;
+
+}  // namespace
+
 struct AsyncDualPoolScheduler::TaskState {
   Task task;
   TaskContext task_ctx;
@@ -55,6 +65,16 @@ struct AsyncDualPoolScheduler::TaskState {
     }
     if (status_log != nullptr) {
       status_log->push_back(*result);
+    }
+  }
+
+  /// Runs up to `budget` steps in place, while each returns `Continue`.
+  void Steps(int budget) {
+    for (int step = 0; step < budget; ++step) {
+      Step();
+      if (!result.ok() || !result->IsContinue()) {
+        return;
+      }
     }
   }
 };
@@ -137,12 +157,15 @@ AsyncDualPoolScheduler::TaskFuture AsyncDualPoolScheduler::MakeTaskFuture(
           });
     }
 
-    // Yielded tasks continue on the IO pool, others according to their hint.
-    folly::Executor* executor =
-        state->result->IsYield() || state->task.Hint().type == TaskHint::Type::IO
-            ? io_executor
-            : cpu_executor;
-    return folly::via(executor).thenValue([state](auto&&) { state->Step(); });
+    // Yielded tasks continue on the IO pool, others according to their hint. The step
+    // after a yield runs alone, so that the one after it returns to the hinted pool.
+    const bool yielded = state->result->IsYield();
+    folly::Executor* executor = yielded || state->task.Hint().type == TaskHint::Type::IO
+                                    ? io_executor
+                                    : cpu_executor;
+    const int budget = yielded ? 1 : kInlineContinueBudget;
+    return folly::via(executor).thenValue(
+        [state, budget](auto&&) { state->Steps(budget); });
   };
 
   return folly::via(cpu_executor_).thenValue([pred, thunk, state](auto&&) {
@@ -198,7 +221,7 @@ AsyncDualPoolScheduler::TaskGroupHandle AsyncDualPoolScheduler::ScheduleTaskGrou
           .semi();
 
   return TaskGroupHandle{std::move(group_future), std::move(statuses_shared),
-                         std::move(cancellation)};
+                         cancellation, detail::CancelOnDrop(cancellation)};
 }
 
 Result<TaskStatus> AsyncDualPoolScheduler::WaitTaskGroup(TaskGroupHandle& handle) const {

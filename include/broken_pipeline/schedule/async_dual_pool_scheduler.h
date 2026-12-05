@@ -23,6 +23,7 @@
 /// `detail::CallbackResumer`/`detail::FutureAwaiter` for blocked tasks.
 
 #include "detail/callback_resumer.h"
+#include "detail/cancel_on_drop.h"
 #include "detail/future_awaiter.h"
 #include "traits.h"
 
@@ -53,6 +54,9 @@ namespace bp::schedule {
 /// - Routes tasks to the IO pool when `TaskHint::Type::IO` is set.
 /// - Treats `TaskStatus::Yield()` as a handoff point to the IO pool for a single
 ///   step, then resumes normal scheduling.
+/// - After `TaskStatus::Continue()`, up to 16 further steps run in place on the same
+///   worker; then the task goes back through its executor's queue behind other work.
+///   (A trip through the queue costs more than a typical step.)
 /// - Aggregates per-task results and optionally invokes the TaskGroup continuation.
 /// - The first task instance to fail (return an error or throw) cancels the group: task
 ///   instances still waiting on an awaiter are woken and, like every task instance not
@@ -92,6 +96,9 @@ class AsyncDualPoolScheduler {
     std::shared_ptr<std::vector<TaskStatus>> statuses;
     /// Cancels the group, see `CancelTaskGroup`.
     std::shared_ptr<detail::GroupCancellation> cancellation;
+    /// Destroying a handle that was not waited for cancels its group, which ends on
+    /// the executors; the destructor does not wait for it.
+    detail::CancelOnDrop cancel_on_drop;
   };
 
   /// @brief Schedule all tasks in a TaskGroup and return a handle for completion.

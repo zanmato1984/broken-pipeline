@@ -260,4 +260,28 @@ TEST(SingleThreadAwaiterTest, AllResumeFirst) {
   }
 }
 
+// PipeExec hands a resumer that stays pending to every new awaiter while its lane blocks
+// again and again. The callbacks of awaiters that are gone must not pile up on it.
+TEST(SingleThreadAwaiterTest, APendingResumerKeepsNoCallbacksOfAwaitersThatAreGone) {
+  auto pending = std::make_shared<detail::SingleThreadResumer>();
+  for (int i = 0; i < 10000; ++i) {
+    ASSERT_OK_AND_ASSIGN(
+        auto awaiter, detail::SingleThreadAwaiter::MakeSingleThreadAwaiter(1, {pending}));
+  }
+  EXPECT_LT(pending->NumPendingCallbacks(), 32u);
+
+  // A live awaiter's callback stays, and runs.
+  ASSERT_OK_AND_ASSIGN(
+      auto awaiter, detail::SingleThreadAwaiter::MakeSingleThreadAwaiter(1, {pending}));
+  for (int i = 0; i < 100; ++i) {
+    ASSERT_OK_AND_ASSIGN(
+        auto gone, detail::SingleThreadAwaiter::MakeSingleThreadAwaiter(1, {pending}));
+  }
+  bool called = false;
+  pending->AddCallback([&called] { called = true; });
+  pending->Resume();
+  EXPECT_TRUE(called);
+  EXPECT_EQ(pending->NumPendingCallbacks(), 0u);
+}
+
 }  // namespace bp::schedule::test

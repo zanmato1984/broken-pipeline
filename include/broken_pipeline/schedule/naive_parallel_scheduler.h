@@ -23,6 +23,7 @@
 /// examples, and as a reference implementation.
 
 #include "detail/callback_resumer.h"
+#include "detail/cancel_on_drop.h"
 #include "detail/conditional_awaiter.h"
 #include "traits.h"
 
@@ -68,6 +69,9 @@ class NaiveParallelScheduler {
     std::shared_ptr<std::vector<TaskStatus>> statuses;
     /// Cancels the group, see `CancelTaskGroup`.
     std::shared_ptr<detail::GroupCancellation> cancellation;
+    /// Destroying a handle that was not waited for cancels its group, then waits for
+    /// the group's threads to exit (as `future`'s destructor does).
+    detail::CancelOnDrop cancel_on_drop;
   };
 
   /// @brief Schedule all tasks in a TaskGroup and return a handle for completion.

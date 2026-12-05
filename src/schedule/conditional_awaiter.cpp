@@ -37,14 +37,18 @@ Result<std::shared_ptr<ConditionalAwaiter>> ConditionalAwaiter::MakeConditionalA
       return Status::Invalid("ConditionalAwaiter: unexpected resumer type");
     }
     // Weak: resumers must not keep their awaiter alive (that would be a cycle, leaked
-    // whenever a resumer never fires). Whoever waits on the awaiter owns it.
-    casted->AddCallback([weak = std::weak_ptr<ConditionalAwaiter>(awaiter)]() {
-      if (auto awaiter = weak.lock()) {
-        std::unique_lock<std::mutex> lock(awaiter->mutex_);
-        awaiter->readies_++;
-        awaiter->cv_.notify_all();
-      }
-    });
+    // whenever a resumer never fires). Whoever waits on the awaiter owns it. The
+    // awaiter is also the callback's owner, so the resumer drops the callback once the
+    // awaiter is gone.
+    casted->AddCallback(
+        [weak = std::weak_ptr<ConditionalAwaiter>(awaiter)]() {
+          if (auto awaiter = weak.lock()) {
+            std::unique_lock<std::mutex> lock(awaiter->mutex_);
+            awaiter->readies_++;
+            awaiter->cv_.notify_all();
+          }
+        },
+        awaiter);
   }
   return awaiter;
 }

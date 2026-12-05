@@ -152,6 +152,7 @@ jobs:
       - name: Configure
         run: >
           cmake --preset tests -DCMAKE_PREFIX_PATH="$CONDA_PREFIX"
+          -DBROKEN_PIPELINE_BUILD_BENCHMARKS=ON
           -DCMAKE_CXX_FLAGS="$CXXFLAGS ${{ matrix.sanitize }}"
           -DCMAKE_EXE_LINKER_FLAGS="$LDFLAGS ${{ matrix.sanitize }}"
 
@@ -164,6 +165,11 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0
           GTEST_FILTER: ${{ matrix.gtest_filter || '*' }}
         run: ctest --preset tests --timeout 300 --repeat until-fail:3
+
+      # Shared runners are noisy; this checks that every scheduler runs the benchmark.
+      - name: Scheduler benchmark
+        if: matrix.sanitize == ''
+        run: ./build/tests/benchmarks/broken-pipeline-scheduler-overhead 20000
 
       - name: Build and run the system-Arrow example
         if: matrix.sanitize == ''

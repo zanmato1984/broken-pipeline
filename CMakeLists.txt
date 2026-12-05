@@ -26,7 +26,7 @@ add_library(broken_pipeline::broken_pipeline ALIAS broken_pipeline)
 
 option(BROKEN_PIPELINE_BUILD_SCHEDULE "Build broken_pipeline schedule library" OFF)
 option(BROKEN_PIPELINE_BUILD_TESTS "Build broken_pipeline tests" OFF)
-option(BROKEN_PIPELINE_BUILD_BENCHMARKS "Build broken_pipeline core benchmarks" OFF)
+option(BROKEN_PIPELINE_BUILD_BENCHMARKS "Build broken_pipeline benchmarks" OFF)
 
 if(BROKEN_PIPELINE_BUILD_TESTS AND NOT BROKEN_PIPELINE_BUILD_SCHEDULE)
   message(STATUS "broken_pipeline: building core tests only (GoogleTest). "

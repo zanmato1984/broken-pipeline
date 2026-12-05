@@ -273,8 +273,8 @@ ParallelCoroScheduler::TaskGroupHandle ParallelCoroScheduler::ScheduleTaskGroup(
         return RunGroup(run, cont, statuses.get());
       });
 
-  return TaskGroupHandle{std::move(fut), std::move(statuses_shared),
-                         std::move(cancellation)};
+  return TaskGroupHandle{std::move(fut), std::move(statuses_shared), cancellation,
+                         detail::CancelOnDrop(cancellation)};
 }
 
 Result<TaskStatus> ParallelCoroScheduler::WaitTaskGroup(TaskGroupHandle& handle) const {
