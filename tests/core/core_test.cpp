@@ -26,6 +26,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -234,8 +235,9 @@ Result<TaskStatus> Drive(const TaskGroup& group, bp::TaskId task_id) {
 enum class Runtime { kStateMachine, kCoroutine };
 
 template <class T>
-bp::TaskGroup<T> MakeGroup(const bp::PipelineExec<T>& exec, Runtime runtime) {
-  const auto& stage = exec.Pipelinexes().at(0);
+bp::TaskGroup<T> MakeGroup(const bp::PipelineExec<T>& exec, Runtime runtime,
+                           std::size_t stage_id = 0) {
+  const auto& stage = exec.Pipelinexes().at(stage_id);
   return runtime == Runtime::kStateMachine ? stage.PipeExec().TaskGroup()
                                            : stage.PipeExecCoro().TaskGroup();
 }
@@ -651,6 +653,191 @@ TEST_P(CoreTest, ProtocolViolationAbortsWithoutTheHook) {
         (void)group.Task()(MakeContext<MinimalTraits>(), 0);
       },
       "operator protocol violation: a sink must return PIPE_SINK_NEEDS_MORE or BLOCKED");
+}
+
+// --- Operator exceptions -----------------------------------------------------------
+
+/// Squares batches; throws on `throw_on`.
+class ThrowingPipe final : public bp::PipeOp<Traits> {
+ public:
+  explicit ThrowingPipe(long throw_on) : throw_on_(throw_on) {}
+
+  bp::PipelinePipe<Traits> Pipe() override {
+    return
+        [this](const TaskContext&, bp::ThreadId, std::optional<long> input) -> OpResult {
+          if (*input == throw_on_) {
+            throw std::runtime_error("pipe exploded");
+          }
+          return OpOutput::PipeEven(*input * *input);
+        };
+  }
+  bp::PipelineDrain<Traits> Drain() override { return {}; }
+  std::unique_ptr<bp::SourceOp<Traits>> ImplicitSource() override { return nullptr; }
+
+ private:
+  long throw_on_;
+};
+
+TEST_P(CoreTest, OperatorExceptionPropagatesAndCancelsThePlan) {
+  constexpr std::size_t kDop = 2;
+  RangeSource source(kDop, /*n=*/10);
+  ThrowingPipe pipe(/*throw_on=*/3);
+  SumSink sink;
+  bp::Pipeline<Traits> pipeline("P", {{&source, {&pipe}}}, &sink);
+  auto exec = bp::Compile(pipeline, kDop);
+  auto group = MakeGroup(exec, GetParam());
+  const auto ctx = MakeContext();
+
+  EXPECT_THROW(
+      {
+        for (int i = 0; i < 10; ++i) {
+          (void)group.Task()(ctx, 0);
+        }
+      },
+      std::runtime_error);
+  // The batch in flight is not silently dropped by a later call: every lane is
+  // cancelled, as after an error.
+  for (bp::TaskId task_id = 0; task_id < kDop; ++task_id) {
+    auto next_r = group.Task()(ctx, task_id);
+    ASSERT_TRUE(next_r.ok());
+    EXPECT_TRUE(next_r.ValueOrDie().IsCancelled());
+  }
+  EXPECT_EQ(sink.sum.load(), 1 + 4);
+}
+
+// --- Compilation -------------------------------------------------------------------
+
+/// Emits `values` on lane 0 only. Named, for topology checks.
+class ListSource final : public bp::SourceOp<Traits> {
+ public:
+  explicit ListSource(std::string name, std::vector<long> values = {})
+      : bp::SourceOp<Traits>(std::move(name)), values_(std::move(values)) {}
+
+  bp::PipelineSource<Traits> Source() override {
+    return [this](const TaskContext&, bp::ThreadId lane) -> OpResult {
+      if (lane == 0 && next_ < values_.size()) {
+        return OpOutput::SourcePipeHasMore(values_[next_++]);
+      }
+      return OpOutput::Finished();
+    };
+  }
+  std::vector<TaskGroup> Frontend() override { return {}; }
+  std::optional<TaskGroup> Backend() override { return std::nullopt; }
+
+ private:
+  std::vector<long> values_;
+  std::size_t next_ = 0;
+};
+
+/// Passes batches through; its implicit source (if named) emits `implicit_values`.
+class SplittingPipe final : public bp::PipeOp<Traits> {
+ public:
+  SplittingPipe(std::string name, std::string implicit_name = {},
+                std::vector<long> implicit_values = {})
+      : bp::PipeOp<Traits>(std::move(name)),
+        implicit_name_(std::move(implicit_name)),
+        implicit_values_(std::move(implicit_values)) {}
+
+  bp::PipelinePipe<Traits> Pipe() override {
+    return [](const TaskContext&, bp::ThreadId, std::optional<long> input) -> OpResult {
+      return OpOutput::PipeEven(*input);
+    };
+  }
+  bp::PipelineDrain<Traits> Drain() override { return {}; }
+  std::unique_ptr<bp::SourceOp<Traits>> ImplicitSource() override {
+    if (implicit_name_.empty()) {
+      return nullptr;
+    }
+    return std::make_unique<ListSource>(implicit_name_, implicit_values_);
+  }
+
+ private:
+  std::string implicit_name_;
+  std::vector<long> implicit_values_;
+};
+
+std::vector<std::vector<std::string>> StageSources(const bp::PipelineExec<Traits>& exec) {
+  std::vector<std::vector<std::string>> stages;
+  for (const auto& stage : exec.Pipelinexes()) {
+    auto& names = stages.emplace_back();
+    for (const auto& channel : stage.Channels()) {
+      names.push_back(channel.source_op->Name());
+    }
+  }
+  return stages;
+}
+
+// A pipe shared by two channels hands its implicit source to a stage after every stage
+// that feeds it, and everything downstream of that implicit source moves too.
+TEST(CoreCompileTest, StagesComeAfterEveryFeederOfASharedPipe) {
+  ListSource src_a("SrcA"), src_b("SrcB");
+  SplittingPipe px("PX", "SX"), py("PY", "SY"), q("Q", "SQ"), r("R", "SR");
+  SumSink sink;
+  bp::Pipeline<Traits> pipeline("P", {{&src_a, {&px, &py}}, {&src_b, {&q, &r, &px}}},
+                                &sink);
+
+  auto exec = bp::Compile(pipeline, /*dop=*/1);
+
+  // PX is fed in stages 0 (both channels), 1 (SQ -> R -> PX) and 2 (SR -> PX), so SX
+  // runs in stage 3; PY is fed in stages 0 and 3, so SY runs in stage 4.
+  using Names = std::vector<std::vector<std::string>>;
+  EXPECT_EQ(StageSources(exec),
+            (Names{{"SrcA", "SrcB"}, {"SQ"}, {"SR"}, {"SX"}, {"SY"}}));
+  auto pipes_of = [&](std::size_t stage_id) {
+    std::vector<std::string> names;
+    for (auto* pipe : exec.Pipelinexes()[stage_id].Channels()[0].pipe_ops) {
+      names.push_back(pipe->Name());
+    }
+    return names;
+  };
+  EXPECT_EQ(pipes_of(1), (std::vector<std::string>{"R", "PX"}));
+  EXPECT_EQ(pipes_of(2), (std::vector<std::string>{"PX"}));
+  EXPECT_EQ(pipes_of(3), (std::vector<std::string>{"PY"}));
+  EXPECT_TRUE(pipes_of(4).empty());
+  for (std::size_t stage_id = 0; stage_id < exec.Pipelinexes().size(); ++stage_id) {
+    EXPECT_EQ(exec.Pipelinexes()[stage_id].NumImplicitSources(), stage_id > 0 ? 1u : 0u);
+  }
+}
+
+void ExpectCompileError(const bp::Pipeline<Traits>& pipeline, std::size_t dop,
+                        const std::string& what) {
+  try {
+    (void)bp::Compile(pipeline, dop);
+    ADD_FAILURE() << "expected std::invalid_argument containing: " << what;
+  } catch (const std::invalid_argument& e) {
+    EXPECT_NE(std::string(e.what()).find(what), std::string::npos) << e.what();
+  }
+}
+
+TEST(CoreCompileTest, RejectsInvalidPipelines) {
+  ListSource source("Source");
+  SplittingPipe looped("Looped", "Implicit");
+  SumSink sink;
+
+  ExpectCompileError(bp::Pipeline<Traits>("P", {{&source, {}}}, &sink), 0,
+                     "pipeline 'P': dop must be at least 1");
+  ExpectCompileError(bp::Pipeline<Traits>("P", {{&source, {}}, {&source, {}}}, &sink), 1,
+                     "a source feeds more than one channel");
+  ExpectCompileError(bp::Pipeline<Traits>("P", {{&source, {&looped, &looped}}}, &sink), 1,
+                     "would feed its own implicit source");
+}
+
+// The task group of a later stage owns the implicit source it starts from, so it may
+// outlive the compiled plan.
+TEST_P(CoreTest, TaskGroupKeepsItsImplicitSourcesAlive) {
+  ListSource source("Source", {1, 2, 3});
+  SplittingPipe pipe("Pipe", "Implicit", {10, 20});
+  SumSink sink;
+  auto group = [&] {
+    bp::Pipeline<Traits> pipeline("P", {{&source, {&pipe}}}, &sink);
+    auto exec = bp::Compile(pipeline, /*dop=*/1);
+    return MakeGroup(exec, GetParam(), /*stage_id=*/1);
+  }();  // the plan is gone
+
+  auto status_r = Drive(group, 0);
+  ASSERT_TRUE(status_r.ok()) << status_r.status().message();
+  EXPECT_TRUE(status_r.ValueOrDie().IsFinished());
+  EXPECT_EQ(sink.sum.load(), 30);
 }
 
 TEST(CoreCompileTest, PipelineWithoutImplicitSourcesHasOneStage) {

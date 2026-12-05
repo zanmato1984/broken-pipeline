@@ -26,9 +26,11 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -80,30 +82,6 @@ struct SinkExec {
 template <PipelineBreaker Traits>
 class Pipelinexe;
 
-/// @brief Reference small-step runtime for a pipelinexe.
-///
-/// `PipeExec::TaskGroup()` returns a `TaskGroup` with `dop` task instances.
-///
-/// Execution model:
-/// - Each task instance represents one execution lane (the reference runtime uses
-///   `ThreadId = TaskId`).
-/// - Each invocation performs bounded work and can be invoked repeatedly by a scheduler.
-/// - Operator callbacks are invoked in a push-style path (source produces, pipes
-/// transform,
-///   sink consumes). Source output is obtained by the runtime via `Source()`.
-///
-/// Control propagation:
-/// - `TaskStatus::Yield()` is returned when an operator returns `OpOutput::PipeYield()`.
-///   On the next invocation after a yield, the runtime re-enters the yielding operator
-///   (input=nullopt) and expects `OpOutput::PipeYieldBack()` as the yield-back handshake.
-///   This yield/yield-back handshake provides a natural two-phase scheduling point: run
-///   the yielded step in an IO-oriented pool, then schedule subsequent work back on a CPU
-///   pool.
-/// - `TaskStatus::Blocked(awaiter)` is returned when all unfinished channels are blocked;
-///   the awaiter is created by `TaskContext::awaiter_factory` from the channels'
-///   resumers.
-/// - `TaskStatus::Finished()` is returned when all channels are finished.
-/// - After an error, subsequent calls return `TaskStatus::Cancelled()`.
 namespace detail {
 
 /// @brief Reports an operator that broke the `OpOutput` contract.
@@ -127,8 +105,48 @@ OpResult<Traits> ProtocolViolation(const char* message) {
   }
 }
 
+/// @brief Cancels the plan unless dismissed: armed around a task step, it turns an
+/// exception escaping an operator into cancellation (the exception still propagates).
+struct CancelUnlessDismissed {
+  std::atomic_bool& cancelled;
+  bool dismissed = false;
+
+  ~CancelUnlessDismissed() {
+    if (!dismissed) {
+      cancelled.store(true);
+    }
+  }
+};
+
 }  // namespace detail
 
+/// @brief Reference small-step runtime for a pipelinexe.
+///
+/// `PipeExec::TaskGroup()` returns a `TaskGroup` with `dop` task instances.
+///
+/// Execution model:
+/// - Each task instance represents one execution lane (the reference runtime uses
+///   `ThreadId = TaskId`).
+/// - Each invocation performs bounded work and can be invoked repeatedly by a scheduler.
+/// - Operator callbacks are invoked in a push-style path (source produces, pipes
+///   transform, sink consumes). Source output is obtained by the runtime via `Source()`.
+///
+/// Control propagation:
+/// - `TaskStatus::Yield()` is returned when an operator returns `OpOutput::PipeYield()`.
+///   On the next invocation after a yield, the runtime re-enters the yielding operator
+///   (input=nullopt) and expects `OpOutput::PipeYieldBack()` as the yield-back handshake.
+///   This yield/yield-back handshake provides a natural two-phase scheduling point: run
+///   the yielded step in an IO-oriented pool, then schedule subsequent work back on a CPU
+///   pool.
+/// - `TaskStatus::Blocked(awaiter)` is returned when all unfinished channels are blocked;
+///   the awaiter is created by `TaskContext::awaiter_factory` from the channels'
+///   resumers.
+/// - `TaskStatus::Finished()` is returned when all channels are finished.
+/// - After an error, a protocol violation or an exception thrown by an operator (which
+///   propagates to the caller), subsequent calls return `TaskStatus::Cancelled()`.
+///
+/// The task group owns the implicit sources its channels start from, so it may outlive
+/// the `PipelineExec` it came from. The host's own operators must outlive it.
 template <PipelineBreaker Traits>
 class PipeExec {
  public:
@@ -144,10 +162,12 @@ class PipeExec {
  private:
   PipeExec(std::string name,
            const std::vector<typename Pipeline<Traits>::Channel>& channels,
+           std::vector<std::shared_ptr<SourceOp<Traits>>> implicit_sources,
            SinkOp<Traits>* sink_op, std::size_t dop)
       : name_(std::move(name)),
         dop_(dop),
-        exec_(std::make_shared<Exec>(channels, sink_op, dop_)) {}
+        exec_(std::make_shared<Exec>(channels, std::move(implicit_sources), sink_op,
+                                     dop_)) {}
 
   friend class Pipelinexe<Traits>;
 
@@ -156,9 +176,8 @@ class PipeExec {
     class Channel {
      public:
       Channel(const typename Pipeline<Traits>::Channel& channel, SinkOp<Traits>* sink_op,
-              std::size_t channel_id, std::size_t dop, std::atomic_bool& cancelled)
-          : channel_id_(channel_id),
-            source_(channel.source_op->Source()),
+              std::size_t dop, std::atomic_bool& cancelled)
+          : source_(channel.source_op->Source()),
             pipes_(channel.pipe_ops.size()),
             sink_(sink_op->Sink()),
             thread_locals_(dop),
@@ -356,8 +375,6 @@ class PipeExec {
         return detail::ProtocolViolation<Traits>(message);
       }
 
-      std::size_t channel_id_;
-
       PipelineSource<Traits> source_;
       std::vector<std::pair<PipelinePipe<Traits>, PipelineDrain<Traits>>> pipes_;
       PipelineSink<Traits> sink_;
@@ -376,11 +393,12 @@ class PipeExec {
     };
 
     Exec(const std::vector<typename Pipeline<Traits>::Channel>& channels,
+         std::vector<std::shared_ptr<SourceOp<Traits>>> implicit_sources,
          SinkOp<Traits>* sink_op, std::size_t dop)
-        : cancelled_(false) {
+        : implicit_sources_(std::move(implicit_sources)), cancelled_(false) {
       channels_.reserve(channels.size());
-      for (std::size_t i = 0; i < channels.size(); ++i) {
-        channels_.emplace_back(channels[i], sink_op, i, dop, cancelled_);
+      for (const auto& channel : channels) {
+        channels_.emplace_back(channel, sink_op, dop, cancelled_);
       }
       thread_locals_.reserve(dop);
       for (std::size_t i = 0; i < dop; ++i) {
@@ -390,10 +408,18 @@ class PipeExec {
 
     Result<Traits, TaskStatus> operator()(const TaskContext<Traits>& task_ctx,
                                           TaskId task_id) {
-      const ThreadId thread_id = static_cast<ThreadId>(task_id);
       if (cancelled_.load()) {
         return Result<Traits, TaskStatus>(TaskStatus::Cancelled());
       }
+      detail::CancelUnlessDismissed cancel_on_exception{cancelled_};
+      auto result = Step(task_ctx, task_id);
+      cancel_on_exception.dismissed = true;
+      return result;
+    }
+
+   private:
+    Result<Traits, TaskStatus> Step(const TaskContext<Traits>& task_ctx, TaskId task_id) {
+      const ThreadId thread_id = static_cast<ThreadId>(task_id);
 
       bool all_finished = true;
       bool all_unfinished_blocked = true;
@@ -487,6 +513,9 @@ class PipeExec {
       std::optional<std::size_t> yielded_channel;
     };
 
+    // Keeps the implicit sources the channels start from alive as long as any task
+    // group of this runtime.
+    std::vector<std::shared_ptr<SourceOp<Traits>>> implicit_sources_;
     std::vector<Channel> channels_;
     std::vector<ThreadLocal> thread_locals_;
 
@@ -578,11 +607,11 @@ class CoroStepper {
 
 }  // namespace detail
 
-/// @brief Coroutine-based variant of `PipeExec` (prototype).
+/// @brief Coroutine-based variant of `PipeExec`, interchangeable with it.
 ///
-/// This implementation preserves the same external small-step API as `PipeExec`
-/// (`TaskGroup` -> `Task` -> `TaskStatus`) but uses a per-(channel,thread) C++20
-/// coroutine to hold re-entry state, aiming to simplify the control flow.
+/// It has the same external small-step API (`TaskGroup` -> `Task` -> `TaskStatus`) and
+/// takes exactly the same steps, but holds re-entry state in per-(channel, thread) C++20
+/// coroutines instead of an explicit state machine.
 ///
 /// Note:
 /// - This runtime does not introduce any threads; it is still driven by repeated
@@ -602,10 +631,12 @@ class PipeExecCoro {
  private:
   PipeExecCoro(std::string name,
                const std::vector<typename Pipeline<Traits>::Channel>& channels,
+               std::vector<std::shared_ptr<SourceOp<Traits>>> implicit_sources,
                SinkOp<Traits>* sink_op, std::size_t dop)
       : name_(std::move(name)),
         dop_(dop),
-        exec_(std::make_shared<Exec>(channels, sink_op, dop_)) {}
+        exec_(std::make_shared<Exec>(channels, std::move(implicit_sources), sink_op,
+                                     dop_)) {}
 
   friend class Pipelinexe<Traits>;
 
@@ -614,9 +645,8 @@ class PipeExecCoro {
     class Channel {
      public:
       Channel(const typename Pipeline<Traits>::Channel& channel, SinkOp<Traits>* sink_op,
-              std::size_t channel_id, std::size_t dop, std::atomic_bool& cancelled)
-          : channel_id_(channel_id),
-            source_(channel.source_op->Source()),
+              std::size_t dop, std::atomic_bool& cancelled)
+          : source_(channel.source_op->Source()),
             pipes_(channel.pipe_ops.size()),
             sink_(sink_op->Sink()),
             steppers_(dop),
@@ -868,8 +898,6 @@ class PipeExecCoro {
         return detail::ProtocolViolation<Traits>(message);
       }
 
-      std::size_t channel_id_;
-
       PipelineSource<Traits> source_;
       std::vector<std::pair<PipelinePipe<Traits>, PipelineDrain<Traits>>> pipes_;
       PipelineSink<Traits> sink_;
@@ -882,23 +910,35 @@ class PipeExecCoro {
     };
 
     Exec(const std::vector<typename Pipeline<Traits>::Channel>& channels,
+         std::vector<std::shared_ptr<SourceOp<Traits>>> implicit_sources,
          SinkOp<Traits>* sink_op, std::size_t dop)
-        : steppers_(dop), task_ctxs_(dop, nullptr), cancelled_(false) {
+        : implicit_sources_(std::move(implicit_sources)),
+          steppers_(dop),
+          task_ctxs_(dop, nullptr),
+          cancelled_(false) {
       channels_.reserve(channels.size());
-      for (std::size_t i = 0; i < channels.size(); ++i) {
-        channels_.emplace_back(channels[i], sink_op, i, dop, cancelled_);
+      for (const auto& channel : channels) {
+        channels_.emplace_back(channel, sink_op, dop, cancelled_);
       }
     }
 
     Result<Traits, TaskStatus> operator()(const TaskContext<Traits>& task_ctx,
                                           TaskId task_id) {
+      // Checked here as well as in the coroutine: after an operator exception the
+      // lane's coroutine is finished and must not be resumed.
+      if (cancelled_.load()) {
+        return Result<Traits, TaskStatus>(TaskStatus::Cancelled());
+      }
+      detail::CancelUnlessDismissed cancel_on_exception{cancelled_};
       const ThreadId thread_id = static_cast<ThreadId>(task_id);
       task_ctxs_[thread_id] = &task_ctx;
       auto& stepper = steppers_[thread_id];
       if (!stepper) {
         stepper = Run(thread_id);
       }
-      return stepper.Next();
+      auto result = stepper.Next();
+      cancel_on_exception.dismissed = true;
+      return result;
     }
 
    private:
@@ -1010,6 +1050,7 @@ class PipeExecCoro {
       }
     }
 
+    std::vector<std::shared_ptr<SourceOp<Traits>>> implicit_sources_;
     std::vector<Channel> channels_;
     std::vector<Stepper> steppers_;
     std::vector<const TaskContext<Traits>*> task_ctxs_;
@@ -1035,9 +1076,8 @@ class PipelineCompiler;
 /// Notes:
 /// - A pipelinexe may contain multiple channels feeding the same sink. This is useful for
 ///   union-all-like fan-in operators.
-/// - A pipelinexe keeps implicit sources returned from `PipeOp::ImplicitSource()` alive
-/// for
-///   the duration of the compiled plan.
+/// - A pipelinexe shares ownership of the implicit sources returned from
+///   `PipeOp::ImplicitSource()` with the runtimes (and task groups) made from it.
 ///
 /// Pipelinexes are executed in sequence order by the host.
 template <PipelineBreaker Traits>
@@ -1072,17 +1112,19 @@ class Pipelinexe {
 
   /// @brief Returns the reference runtime that runs this pipelinexe.
   bp::PipeExec<Traits> PipeExec() const {
-    return bp::PipeExec<Traits>(name_, channels_, sink_op_, dop_);
+    return bp::PipeExec<Traits>(name_, channels_, implicit_sources_keepalive_, sink_op_,
+                                dop_);
   }
 
-  /// @brief Returns the coroutine-based runtime prototype that runs this pipelinexe.
+  /// @brief Returns the coroutine-based runtime that runs this pipelinexe.
   bp::PipeExecCoro<Traits> PipeExecCoro() const {
-    return bp::PipeExecCoro<Traits>(name_, channels_, sink_op_, dop_);
+    return bp::PipeExecCoro<Traits>(name_, channels_, implicit_sources_keepalive_,
+                                    sink_op_, dop_);
   }
 
  private:
   Pipelinexe(std::string name, std::vector<typename Pipeline<Traits>::Channel> channels,
-             std::vector<std::unique_ptr<SourceOp<Traits>>> implicit_sources_keepalive,
+             std::vector<std::shared_ptr<SourceOp<Traits>>> implicit_sources_keepalive,
              SinkOp<Traits>* sink_op, std::size_t dop)
       : name_(std::move(name)),
         channels_(std::move(channels)),
@@ -1094,7 +1136,7 @@ class Pipelinexe {
 
   std::string name_;
   std::vector<typename Pipeline<Traits>::Channel> channels_;
-  std::vector<std::unique_ptr<SourceOp<Traits>>> implicit_sources_keepalive_;
+  std::vector<std::shared_ptr<SourceOp<Traits>>> implicit_sources_keepalive_;
   SinkOp<Traits>* sink_op_;
   std::size_t dop_;
 };
@@ -1141,11 +1183,14 @@ namespace detail {
 /// @brief Internal compiler that splits a `Pipeline` into an ordered list of
 /// Pipelinexes (`Pipelinexe`).
 ///
-/// Splitting rule (current):
+/// Splitting rule:
 /// - Only pipe implicit sources (`PipeOp::ImplicitSource()`) create pipelinexe
-/// boundaries.
-/// - When a pipe provides an implicit source, the downstream pipe chain becomes a new
-///   channel rooted at that implicit source in a later pipelinexe.
+///   boundaries. A pipe's implicit source roots a new channel that continues with the
+///   pipes after that pipe (in the first channel that lists it).
+/// - That channel runs in a later pipelinexe than every channel that runs the pipe, so
+///   the implicit source starts only once the pipe has seen all of its input, also when
+///   several channels share the pipe. Pipelinexe 0 holds the pipeline's own channels;
+///   each further one is one past the latest pipelinexe feeding any of its channels.
 ///
 /// Note:
 /// - `SinkOp::ImplicitSource()` is intentionally not used by this compiler. It is a
@@ -1158,8 +1203,11 @@ class PipelineCompiler {
       : pipeline_(pipeline), dop_(dop) {}
 
   PipelineExec<Traits> Compile() && {
-    ExtractTopology();
-    SortTopology();
+    if (dop_ == 0) {
+      Fail("dop must be at least 1");
+    }
+    CollectChannels();
+    AssignStages();
     auto pipelinexes = BuildPipelinexes();
 
     SinkExec<Traits> sink;
@@ -1171,93 +1219,104 @@ class PipelineCompiler {
   }
 
  private:
-  void ExtractTopology() {
-    std::unordered_map<PipeOp<Traits>*, SourceOp<Traits>*> pipe_source_map;
+  struct CompiledChannel {
+    typename Pipeline<Traits>::Channel channel;
+    /// The implicit source a derived channel is rooted at (null for the pipeline's own).
+    std::shared_ptr<SourceOp<Traits>> implicit_source;
+    /// The channels that run the pipe whose implicit source roots this channel.
+    std::vector<std::size_t> feeders;
+    std::size_t stage = 0;
+  };
 
-    for (auto& channel : pipeline_.Channels()) {
-      std::size_t id = 0;
-      topology_.emplace(
-          channel.source_op,
-          std::pair<std::size_t, typename Pipeline<Traits>::Channel>{id++, channel});
-      sources_keep_order_.push_back(channel.source_op);
+  [[noreturn]] void Fail(const std::string& what) const {
+    throw std::invalid_argument("pipeline '" + pipeline_.Name() + "': " + what);
+  }
 
-      for (std::size_t i = 0; i < channel.pipe_ops.size(); ++i) {
-        auto* pipe = channel.pipe_ops[i];
+  /// Collects the pipeline's channels, then one channel per implicit source.
+  void CollectChannels() {
+    std::unordered_set<SourceOp<Traits>*> sources;
+    for (const auto& channel : pipeline_.Channels()) {
+      if (!sources.insert(channel.source_op).second) {
+        Fail("a source feeds more than one channel; every channel needs its own source");
+      }
+      channels_.push_back(CompiledChannel{channel, nullptr, {}});
+    }
 
-        if (pipe_source_map.count(pipe) == 0) {
-          if (auto implicit_source_up = pipe->ImplicitSource(); implicit_source_up) {
-            auto* implicit_source = implicit_source_up.get();
-            pipe_source_map.emplace(pipe, implicit_source);
-
-            typename Pipeline<Traits>::Channel new_channel{
-                implicit_source,
-                std::vector<PipeOp<Traits>*>(channel.pipe_ops.begin() + i + 1,
-                                             channel.pipe_ops.end())};
-
-            topology_.emplace(implicit_source,
-                              std::pair<std::size_t, typename Pipeline<Traits>::Channel>{
-                                  id++, std::move(new_channel)});
-            sources_keep_order_.push_back(implicit_source);
-            implicit_sources_keepalive_.emplace(implicit_source,
-                                                std::move(implicit_source_up));
+    // Derived channels are appended as they are found, and walked too. A pipe's
+    // implicit source is asked for once.
+    std::unordered_map<PipeOp<Traits>*, std::optional<std::size_t>> channel_of_pipe;
+    for (std::size_t index = 0; index < channels_.size(); ++index) {
+      const auto pipes = channels_[index].channel.pipe_ops;  // channels_ may grow
+      for (std::size_t position = 0; position < pipes.size(); ++position) {
+        auto it = channel_of_pipe.find(pipes[position]);
+        if (it == channel_of_pipe.end()) {
+          std::optional<std::size_t> target;
+          if (auto owned = pipes[position]->ImplicitSource(); owned) {
+            std::shared_ptr<SourceOp<Traits>> implicit_source(std::move(owned));
+            typename Pipeline<Traits>::Channel derived{
+                implicit_source.get(),
+                std::vector<PipeOp<Traits>*>(pipes.begin() + position + 1, pipes.end())};
+            channels_.push_back(
+                CompiledChannel{std::move(derived), std::move(implicit_source), {}});
+            target = channels_.size() - 1;
           }
-        } else {
-          auto* implicit_source = pipe_source_map[pipe];
-          if (topology_[implicit_source].first < id) {
-            topology_[implicit_source].first = id++;
-          }
+          it = channel_of_pipe.emplace(pipes[position], target).first;
+        }
+        if (it->second.has_value()) {
+          channels_[*it->second].feeders.push_back(index);
         }
       }
     }
   }
 
-  void SortTopology() {
-    for (auto* source : sources_keep_order_) {
-      auto& pipelinexe_info = topology_[source];
-      if (implicit_sources_keepalive_.count(source) > 0) {
-        pipelinexe_infos_[pipelinexe_info.first].first.push_back(
-            std::move(implicit_sources_keepalive_[source]));
+  /// Longest path: a channel's stage is one past its latest feeder's. Relaxation
+  /// settles within one round per channel unless the feeding relation has a cycle.
+  void AssignStages() {
+    for (std::size_t rounds = 0;; ++rounds) {
+      bool changed = false;
+      for (auto& target : channels_) {
+        for (auto feeder : target.feeders) {
+          if (target.stage <= channels_[feeder].stage) {
+            target.stage = channels_[feeder].stage + 1;
+            changed = true;
+          }
+        }
       }
-      pipelinexe_infos_[pipelinexe_info.first].second.push_back(
-          std::move(pipelinexe_info.second));
+      if (!changed) {
+        return;
+      }
+      if (rounds >= channels_.size()) {
+        Fail("a pipe appears twice on one path and would feed its own implicit source");
+      }
     }
   }
 
   std::vector<Pipelinexe<Traits>> BuildPipelinexes() {
+    std::map<std::size_t, std::pair<std::vector<std::shared_ptr<SourceOp<Traits>>>,
+                                    std::vector<typename Pipeline<Traits>::Channel>>>
+        stages;
+    for (auto& compiled : channels_) {
+      auto& stage = stages[compiled.stage];
+      if (compiled.implicit_source != nullptr) {
+        stage.first.push_back(std::move(compiled.implicit_source));
+      }
+      stage.second.push_back(std::move(compiled.channel));
+    }
+
     std::vector<Pipelinexe<Traits>> pipelinexes;
-
-    if (pipelinexe_infos_.empty()) {
-      return pipelinexes;
-    }
-
-    pipelinexes.reserve(pipelinexe_infos_.size());
-
-    for (auto& [id, pipelinexe_info] : pipelinexe_infos_) {
-      auto implicit_sources = std::move(pipelinexe_info.first);
-      auto pipeline_channels = std::move(pipelinexe_info.second);
-
+    pipelinexes.reserve(stages.size());
+    for (auto& [id, stage] : stages) {
       auto name = "pipelinexe" + std::to_string(id) + "(" + pipeline_.Name() + ")";
-      pipelinexes.push_back(
-          Pipelinexe<Traits>(std::move(name), std::move(pipeline_channels),
-                             std::move(implicit_sources), pipeline_.Sink(), dop_));
+      pipelinexes.push_back(Pipelinexe<Traits>(std::move(name), std::move(stage.second),
+                                               std::move(stage.first), pipeline_.Sink(),
+                                               dop_));
     }
-
     return pipelinexes;
   }
 
   const Pipeline<Traits>& pipeline_;
   std::size_t dop_;
-
-  std::unordered_map<SourceOp<Traits>*,
-                     std::pair<std::size_t, typename Pipeline<Traits>::Channel>>
-      topology_;
-  std::vector<SourceOp<Traits>*> sources_keep_order_;
-  std::unordered_map<SourceOp<Traits>*, std::unique_ptr<SourceOp<Traits>>>
-      implicit_sources_keepalive_;
-
-  std::map<std::size_t, std::pair<std::vector<std::unique_ptr<SourceOp<Traits>>>,
-                                  std::vector<typename Pipeline<Traits>::Channel>>>
-      pipelinexe_infos_;
+  std::vector<CompiledChannel> channels_;
 };
 
 }  // namespace detail
@@ -1271,6 +1330,9 @@ class PipelineCompiler {
 /// - owns implicit sources returned from `PipeOp::ImplicitSource()` to keep them alive
 ///
 /// This function does not call `SinkOp::ImplicitSource()`.
+///
+/// @throws std::invalid_argument if `dop` is 0, if one source operator feeds more than
+/// one channel, or if a pipe appears twice on one path.
 template <PipelineBreaker Traits>
 PipelineExec<Traits> Compile(const Pipeline<Traits>& pipeline, std::size_t dop) {
   return detail::PipelineCompiler<Traits>(pipeline, dop).Compile();
