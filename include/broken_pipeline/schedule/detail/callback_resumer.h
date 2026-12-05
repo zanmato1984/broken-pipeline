@@ -28,7 +28,6 @@
 #include <functional>
 #include <memory>
 #include <utility>
-#include <vector>
 
 namespace bp::schedule::detail {
 
@@ -44,25 +43,19 @@ class CallbackResumer : public bp::Resumer {
  public:
   using Callback = ResumeCallbacks::Callback;
 
-  /// @brief Marks the resumer resumed and runs its callbacks, once.
-  void Resume() override {
-    std::vector<Callback> callbacks;
-    if (!callbacks_.Fire(&callbacks)) {
-      return;
-    }
-    for (auto& cb : callbacks) {
-      cb();
-    }
-  }
+  /// @brief Marks the resumer resumed and runs its callbacks, once: those of the
+  /// awaiters first (which wake their tasks), then the others. Every callback is called
+  /// even if one throws; then the first exception is rethrown.
+  void Resume() override { callbacks_.Fire(); }
 
   bool IsResumed() const override { return callbacks_.Fired(); }
 
   /// @brief Registers `cb` to run when the resumer is resumed, or runs it at once on
   /// the caller's thread if it already was.
   ///
-  /// `owner`, if set, is the awaiter `cb` notifies: `cb` is dropped once `owner` is
-  /// gone, so a resumer that stays pending does not collect callbacks of awaiters that
-  /// no longer exist.
+  /// `owner`, if set, is the awaiter `cb` notifies: `cb` runs before the callbacks
+  /// registered without one, and is dropped once `owner` is gone, so a resumer that
+  /// stays pending does not collect callbacks of awaiters that no longer exist.
   void AddCallback(Callback cb, std::weak_ptr<const void> owner = {}) {
     if (!callbacks_.Add(cb, std::move(owner)) && cb) {
       cb();

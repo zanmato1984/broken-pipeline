@@ -15,6 +15,9 @@
 #include <broken_pipeline/schedule/traits.h>
 
 #include <broken_pipeline/schedule/async_dual_pool_scheduler.h>
+#include <broken_pipeline/schedule/detail/callback_resumer.h>
+#include <broken_pipeline/schedule/detail/coro_resumer.h>
+#include <broken_pipeline/schedule/detail/single_thread_resumer.h>
 #include <broken_pipeline/schedule/naive_parallel_scheduler.h>
 #include <broken_pipeline/schedule/parallel_coro_scheduler.h>
 #include <broken_pipeline/schedule/run_pipeline.h>
@@ -2073,6 +2076,141 @@ TEST(NaiveParallelSchedulerTest, SchedulingThatThrowsPartwayCancelsWhatItStarted
     EXPECT_EQ(scheduling.get(), "copy failed");
     EXPECT_GE(state->blocked, in_continuation ? kNumTasks : 1);
   }
+}
+
+// --- Follow-ups to issue #6 ------------------------------------------------------------
+
+namespace {
+
+template <typename ResumerType>
+class ResumerTest : public ::testing::Test {};
+
+using ResumerTypes = ::testing::Types<detail::CallbackResumer, detail::CoroResumer,
+                                      detail::SingleThreadResumer>;
+
+struct ResumerNames {
+  template <typename ResumerType>
+  static std::string GetName(int) {
+    if constexpr (std::is_same_v<ResumerType, detail::CallbackResumer>) {
+      return "Callback";
+    } else if constexpr (std::is_same_v<ResumerType, detail::CoroResumer>) {
+      return "Coro";
+    } else {
+      static_assert(std::is_same_v<ResumerType, detail::SingleThreadResumer>);
+      return "SingleThread";
+    }
+  }
+};
+TYPED_TEST_SUITE(ResumerTest, ResumerTypes, ResumerNames);
+
+/// Registers `cb` on `resumer`, a resumer of a bundled scheduler, as a host would: with
+/// no owner.
+void AddHostCallback(const std::shared_ptr<Resumer>& resumer, std::function<void()> cb) {
+  if (auto r = std::dynamic_pointer_cast<detail::CallbackResumer>(resumer)) {
+    r->AddCallback(std::move(cb));
+  } else if (auto r = std::dynamic_pointer_cast<detail::CoroResumer>(resumer)) {
+    r->AddCallback(std::move(cb));
+  } else if (auto r = std::dynamic_pointer_cast<detail::SingleThreadResumer>(resumer)) {
+    r->AddCallback(std::move(cb));
+  } else {
+    ADD_FAILURE() << "unexpected resumer type";
+  }
+}
+
+}  // namespace
+
+// Resuming wakes the awaiters (the callbacks registered with an owner) before it runs
+// the other callbacks, and makes every call even if some throw; then the first
+// exception reaches the thread that resumed. It used to make the calls in the order
+// registered and stop at the first that threw.
+TYPED_TEST(ResumerTest, WakesTheAwaitersFirstAndMakesEveryCallEvenIfOneThrows) {
+  auto resumer = std::make_shared<TypeParam>();
+  auto owner = std::make_shared<int>(0);
+  std::vector<std::string> calls;
+  resumer->AddCallback([&] {
+    calls.push_back("host 1");
+    throw std::runtime_error("host 1 threw");
+  });
+  resumer->AddCallback(
+      [&] {
+        calls.push_back("awaiter 1");
+        throw std::runtime_error("awaiter 1 threw");
+      },
+      owner);
+  resumer->AddCallback([&] {
+    calls.push_back("host 2");
+    throw std::logic_error("host 2 threw");
+  });
+  resumer->AddCallback([&] { calls.push_back("awaiter 2"); }, owner);
+
+  try {
+    resumer->Resume();
+    ADD_FAILURE() << "Resume() did not throw";
+  } catch (const std::runtime_error& e) {
+    EXPECT_STREQ(e.what(), "awaiter 1 threw");
+  }
+  EXPECT_EQ(calls,
+            (std::vector<std::string>{"awaiter 1", "awaiter 2", "host 1", "host 2"}));
+  EXPECT_TRUE(resumer->IsResumed());
+  // Resumed once: resuming again calls nothing.
+  resumer->Resume();
+  EXPECT_EQ(calls.size(), 4u);
+}
+
+// A callback a host registered on a resumer, before the awaiter of the task blocked on
+// it, throws when the resumer is resumed. The task is still woken and runs again, and
+// the exception reaches the thread that resumed. The awaiter's wake-up used to be
+// skipped: the task stayed parked for good.
+TYPED_TEST(ScheduleTest, AResumeCallbackThatThrowsDoesNotLoseTheWakeUp) {
+  TypeParam holder;
+  auto& scheduler = holder.scheduler;
+  std::mutex mutex;
+  std::shared_ptr<Resumer> resumer;  // set once the task blocks
+  std::atomic<int> steps = 0;
+  Task task("Task", [&](const TaskContext& task_ctx, TaskId) -> Result<TaskStatus> {
+    if (steps++ > 0) {
+      return TaskStatus::Finished();
+    }
+    ARROW_ASSIGN_OR_RAISE(auto blocking, task_ctx.resumer_factory());
+    AddHostCallback(blocking, [] { throw std::runtime_error("host callback threw"); });
+    ARROW_ASSIGN_OR_RAISE(auto awaiter, task_ctx.awaiter_factory({blocking}));
+    std::lock_guard<std::mutex> lock(mutex);
+    resumer = std::move(blocking);
+    return TaskStatus::Blocked(std::move(awaiter));
+  });
+  auto handle = scheduler.ScheduleTaskGroup(TaskGroup("Group", std::move(task), 1),
+                                            scheduler.MakeTaskContext());
+
+  // Resumes on another thread, once the task blocked: a SequentialCoroScheduler group
+  // runs only while a thread waits for it.
+  auto resuming = std::async(std::launch::async, [&]() -> std::string {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    std::shared_ptr<Resumer> blocked_on;
+    while (blocked_on == nullptr) {
+      if (std::chrono::steady_clock::now() > deadline) {
+        return "the task did not block";
+      }
+      std::this_thread::yield();
+      std::lock_guard<std::mutex> lock(mutex);
+      blocked_on = resumer;
+    }
+    try {
+      blocked_on->Resume();
+    } catch (const std::runtime_error& e) {
+      return e.what();
+    }
+    return "Resume() did not throw";
+  });
+  auto waiting =
+      std::async(std::launch::async, [&] { return scheduler.WaitTaskGroup(handle); });
+  if (waiting.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+    scheduler.CancelTaskGroup(handle);  // wakes the task
+    ADD_FAILURE() << "the task blocked on the resumer was not woken";
+  }
+  ASSERT_OK_AND_ASSIGN(auto status, waiting.get());
+  EXPECT_TRUE(status.IsFinished()) << status.ToString();
+  EXPECT_EQ(resuming.get(), "host callback threw");
+  EXPECT_EQ(steps, 2);
 }
 
 }  // namespace bp::schedule::test
