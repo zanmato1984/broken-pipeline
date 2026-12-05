@@ -22,6 +22,7 @@
 #include <coroutine>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -153,6 +154,10 @@ class SequentialCoroHandle {
 
   void Cancel() { cancellation_.Cancel(); }
 
+  void OnFirstFailure(std::function<void()> hook) {
+    cancellation_.OnFirstFailure(std::move(hook));
+  }
+
  private:
   struct State {
     std::vector<Result<TaskStatus>> results;
@@ -273,12 +278,6 @@ Result<TaskStatus> detail::SequentialCoroEngine::WaitFor(
     }
   }
 
-  if (target->num_tasks_ == 0) {
-    FinalizeGroup(target);
-    std::unique_lock<std::mutex> lock(mutex_);
-    return *target->state_.final_result;
-  }
-
   bool owns_run = false;
   while (true) {
     std::unique_lock<std::mutex> lock(mutex_);
@@ -324,6 +323,13 @@ void detail::SequentialCoroEngine::RunLoop(detail::SequentialCoroHandle* target)
       }
       entry = ready_.front();
       ready_.pop_front();
+    }
+
+    if (!entry.handle) {
+      // A group without task instances: its entry only completes it, so that its
+      // continuation runs on the engine like any other.
+      FinalizeGroup(entry.owner);
+      continue;
     }
 
     entry.handle.resume();
@@ -381,6 +387,10 @@ void detail::SequentialCoroEngine::EnsureEnqueuedLocked() {
       if (coro.handle) {
         EnqueueLocked({coro.handle, handle});
       }
+    }
+    if (handle->state_.coros.empty()) {
+      // See `RunLoop`.
+      EnqueueLocked({std::coroutine_handle<>{}, handle});
     }
     handle->state_.enqueued = true;
   }
@@ -453,6 +463,13 @@ Result<TaskStatus> SequentialCoroScheduler::WaitTaskGroup(TaskGroupHandle& handl
 void SequentialCoroScheduler::CancelTaskGroup(const TaskGroupHandle& handle) const {
   if (handle.handle != nullptr) {
     handle.handle->Cancel();
+  }
+}
+
+void SequentialCoroScheduler::OnFirstFailure(const TaskGroupHandle& handle,
+                                             std::function<void()> hook) const {
+  if (handle.handle != nullptr) {
+    handle.handle->OnFirstFailure(std::move(hook));
   }
 }
 

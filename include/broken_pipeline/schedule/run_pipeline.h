@@ -123,6 +123,13 @@ auto CallHook(Fn&& fn) -> Result<decltype(fn())> {
   }
 }
 
+/// @brief Whether `Scheduler` reports task failures as they happen
+/// (`OnFirstFailure`), as every scheduler of `bp::schedule` does.
+template <typename Scheduler>
+concept ReportsFirstFailure = requires(
+    const Scheduler& scheduler, const typename Scheduler::TaskGroupHandle& handle,
+    std::function<void()> hook) { scheduler.OnFirstFailure(handle, std::move(hook)); };
+
 /// @brief One run of `RunPipeline`: its backends, and what stops it.
 ///
 /// Each backend is waited for by a thread of its own, so that a backend that fails
@@ -130,8 +137,11 @@ auto CallHook(Fn&& fn) -> Result<decltype(fn())> {
 /// deliver) cancels that group at once. Backends still running when the run ends are
 /// cancelled and waited for.
 ///
-/// The run reports the first group to end other than `Finished`, in time: once one
-/// has, the groups the run cancels because of it are not reported in its place.
+/// The run reports the group that failed first, in time: the first whose task failed
+/// (`OnFirstFailure`) or that ended other than `Finished`, whichever happened first. A
+/// group that fails because of an earlier failure (the run cancelled it, or it lost
+/// the data a failed group was to deliver) is not reported in its place, even when it
+/// ends first.
 template <typename Scheduler>
 class PipelineRun {
  public:
@@ -164,20 +174,19 @@ class PipelineRun {
 
   /// @brief Starts a backend, and a thread that waits for it.
   Status StartBackend(const TaskGroup& group) {
+    const GroupId id = next_group_++;
     backends_.push_back(
-        std::make_unique<Backend>(scheduler_.ScheduleTaskGroup(group, task_ctx_)));
+        std::make_unique<Backend>(id, scheduler_.ScheduleTaskGroup(group, task_ctx_)));
     Backend* watched = backends_.back().get();
+    WatchFailure(watched->handle, id, /*backend=*/true);
     try {
       watched->watcher = std::thread([this, watched] {
         auto result = scheduler_.WaitTaskGroup(watched->handle);
         const bool finished = result.ok() && result->IsFinished();
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!finished && !first_failure_.has_value()) {
-          first_failure_ = result;
-        }
         watched->result = std::move(result);
-        if (!finished && current_) {
-          current_();
+        if (!finished) {
+          FailedLocked(watched->id, /*backend=*/true);
         }
       });
     } catch (const std::exception& e) {
@@ -192,11 +201,13 @@ class PipelineRun {
   /// @brief Runs `group` to its end. Returns what `RunPipeline` returns if the run
   /// stops there, else nullopt.
   std::optional<Result> Run(const TaskGroup& group) {
+    const GroupId id = next_group_++;
     auto handle = scheduler_.ScheduleTaskGroup(group, task_ctx_);
+    WatchFailure(handle, id, /*backend=*/false);
     auto result =
         WaitCancellable([this, &handle] { scheduler_.CancelTaskGroup(handle); },
                         [this, &handle] { return scheduler_.WaitTaskGroup(handle); });
-    return Check(std::move(result));
+    return Check(id, std::move(result));
   }
 
   /// @brief Waits, in start order, for the backends started at `first` or later.
@@ -206,12 +217,8 @@ class PipelineRun {
       Backend& backend = *backends_[first];
       auto result = WaitCancellable(
           [this, &backend] { scheduler_.CancelTaskGroup(backend.handle); },
-          [this, &backend] {
-            backend.watcher.join();
-            std::lock_guard<std::mutex> lock(mutex_);
-            return *backend.result;
-          });
-      if (auto stop = Check(std::move(result))) {
+          [this, &backend] { return Join(backend); });
+      if (auto stop = Check(backend.id, std::move(result))) {
         return stop;
       }
       backends_.erase(backends_.begin() + static_cast<std::ptrdiff_t>(first));
@@ -220,18 +227,53 @@ class PipelineRun {
   }
 
  private:
-  struct Backend {
-    explicit Backend(typename Scheduler::TaskGroupHandle group_handle)
-        : handle(std::move(group_handle)) {}
+  /// Identifies a group of the run: its backends, and the groups it waits for.
+  using GroupId = std::uint64_t;
 
+  struct Backend {
+    Backend(GroupId group_id, typename Scheduler::TaskGroupHandle group_handle)
+        : id(group_id), handle(std::move(group_handle)) {}
+
+    const GroupId id;
     typename Scheduler::TaskGroupHandle handle;
     std::thread watcher;
     /// Set by the watcher once the backend is done.
     std::optional<Result> result;
   };
 
-  /// Waits with `wait`, while a failing backend or the token cancels with `cancel`
-  /// (at once if either already happened).
+  /// Records that group `id` failed, once a task of it fails (if the scheduler says).
+  void WatchFailure(const typename Scheduler::TaskGroupHandle& handle, GroupId id,
+                    bool backend) {
+    if constexpr (ReportsFirstFailure<Scheduler>) {
+      scheduler_.OnFirstFailure(handle, [this, id, backend] {
+        std::lock_guard<std::mutex> lock(mutex_);
+        FailedLocked(id, backend);
+      });
+    }
+  }
+
+  /// Group `id` failed or ended other than `Finished`: it is the run's first failure
+  /// unless one happened before, and a backend cancels the group the run waits for.
+  void FailedLocked(GroupId id, bool backend) {
+    if (!first_failure_.has_value()) {
+      first_failure_ = id;
+    }
+    if (backend && current_) {
+      current_();
+    }
+  }
+
+  /// Waits for a backend's watcher; returns the backend's result.
+  Result Join(Backend& backend) {
+    if (backend.watcher.joinable()) {
+      backend.watcher.join();
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return *backend.result;
+  }
+
+  /// Waits with `wait`, while a failure or the token cancels with `cancel` (at once if
+  /// either already happened).
   template <typename CancelFn, typename WaitFn>
   Result WaitCancellable(CancelFn cancel, WaitFn wait) {
     {
@@ -249,16 +291,31 @@ class PipelineRun {
     return result;
   }
 
-  /// What `RunPipeline` returns if the run stops after a group ended with `result`.
-  std::optional<Result> Check(Result result) {
+  /// What `RunPipeline` returns if the run stops after group `id` ended with `result`.
+  std::optional<Result> Check(GroupId id, Result result) {
+    bool failed = false;
+    Backend* failed_first = nullptr;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      if (!first_failure_.has_value() && !(result.ok() && result->IsFinished())) {
-        first_failure_ = std::move(result);
+      if (!(result.ok() && result->IsFinished())) {
+        FailedLocked(id, /*backend=*/false);
       }
-      if (first_failure_.has_value()) {
-        return *first_failure_;
+      failed = first_failure_.has_value();
+      if (failed && *first_failure_ != id) {
+        // Only backends run alongside the group the run waits for.
+        for (auto& backend : backends_) {
+          if (backend->id == *first_failure_) {
+            failed_first = backend.get();
+          }
+        }
       }
+    }
+    if (failed_first != nullptr) {
+      // A task of it failed, which cancelled it: it ends soon.
+      return Join(*failed_first);
+    }
+    if (failed) {
+      return result;
     }
     if (cancel_.IsCancelled()) {
       return Result(TaskStatus::Cancelled());
@@ -270,11 +327,11 @@ class PipelineRun {
   const TaskContext& task_ctx_;
   CancellationToken cancel_;
   const std::uint64_t run_id_;
+  GroupId next_group_ = 0;
 
   std::mutex mutex_;
-  /// The result of the first group (a backend, or one the run waited for) to end other
-  /// than `Finished`.
-  std::optional<Result> first_failure_;
+  /// The first group to fail (a task of it failed) or end other than `Finished`.
+  std::optional<GroupId> first_failure_;
   /// Cancels the group being waited for, if any.
   std::function<void()> current_;
   /// Started and not yet waited for, in start order.
@@ -293,12 +350,19 @@ class PipelineRun {
 /// 3. The sink's frontends run one after another.
 /// 4. The sink's backend is waited for.
 ///
-/// Returns `TaskStatus::Finished()` once every group has finished. Stops at the first
-/// group that fails or ends otherwise (for example `Cancelled()`) and returns its
-/// result. A backend that fails while other groups run cancels the group being waited
-/// for at the time (which may be blocked on the data the backend was to deliver), and
-/// the backend's result is returned, not that of a group the run cancelled because of
-/// it. `cancel` stops the run from another thread. Either way, the backends still
+/// Returns `TaskStatus::Finished()` once every group has finished. Otherwise it stops
+/// once a group fails or ends otherwise (for example `Cancelled()`), and returns the
+/// result of the group that did so first, in time: the first whose task failed, or that
+/// ended other than `Finished`. A group that fails because of an earlier failure is not
+/// reported in its place, even if it ends first: say a pipelinexe fails while one of its
+/// task instances is still in a long step, and meanwhile a backend fails because the
+/// pipelinexe stopped feeding it. (With a scheduler other than those of `bp::schedule`,
+/// lacking `OnFirstFailure`, failures are ordered by when their groups end.)
+///
+/// A backend that fails while other groups run cancels the group being waited for at
+/// the time (which may be blocked on the data the backend was to deliver), and the
+/// backend's result is returned, not that of a group the run cancelled because of it.
+/// `cancel` stops the run from another thread. Either way, the backends still
 /// running are cancelled and waited for before `RunPipeline` returns. An exception
 /// thrown by an operator hook it calls (`SourceOp::Frontend()`, `Backend()`,
 /// `Source()`, ...) becomes an error.
@@ -310,10 +374,10 @@ class PipelineRun {
 /// Each backend is waited for by a thread `RunPipeline` starts for it.
 ///
 /// `Scheduler` is any scheduler of `bp::schedule` (or one with the same
-/// `ScheduleTaskGroup`, `WaitTaskGroup` and `CancelTaskGroup` members, waiting and
-/// cancelling being safe from different threads). A host that needs another policy
-/// (overlapping pipelinexes, its own error handling) can follow the same order with
-/// those members.
+/// `ScheduleTaskGroup`, `WaitTaskGroup` and `CancelTaskGroup` members, and optionally
+/// `OnFirstFailure`, waiting and cancelling being safe from different threads). A host
+/// that needs another policy (overlapping pipelinexes, its own error handling) can follow
+/// the same order with those members.
 template <typename Scheduler>
 Result<TaskStatus> RunPipeline(Scheduler& scheduler, const PipelineExec& exec,
                                const TaskContext& task_ctx,

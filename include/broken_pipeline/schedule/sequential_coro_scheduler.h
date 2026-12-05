@@ -25,6 +25,7 @@
 #include "traits.h"
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -71,6 +72,9 @@ class SequentialCoroScheduler {
                                     std::vector<TaskStatus>* statuses = nullptr) const;
 
   /// @brief Wait for a scheduled TaskGroup to finish and return its final status.
+  ///
+  /// Any number of threads may wait for a group, and waiting again returns the same
+  /// result.
   Result<TaskStatus> WaitTaskGroup(TaskGroupHandle& handle) const;
 
   /// @brief Cancels a scheduled TaskGroup: no task instance runs another step, and those
@@ -80,6 +84,16 @@ class SequentialCoroScheduler {
   /// (the group stops once a thread drives the engine); cancelling a finished group has
   /// no effect.
   void CancelTaskGroup(const TaskGroupHandle& handle) const;
+
+  /// @brief Calls `hook` once, as soon as a task instance of the group fails (returns
+  /// an error or throws): on the thread that runs that task instance, before the group
+  /// is cancelled, or at once on this thread if one failed already. Never called if
+  /// none fails (an error from the group's continuation is reported only by
+  /// `WaitTaskGroup`). `hook` must be quick and must not wait for a group. Thread-safe.
+  ///
+  /// `RunPipeline` uses it to report the failure that happened first, rather than the
+  /// group that ended first.
+  void OnFirstFailure(const TaskGroupHandle& handle, std::function<void()> hook) const;
 
   /// @brief Convenience helper to schedule a TaskGroup and wait for completion.
   Result<TaskStatus> ScheduleAndWait(const TaskGroup& group,

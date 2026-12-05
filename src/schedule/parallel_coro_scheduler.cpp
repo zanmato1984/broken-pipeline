@@ -278,12 +278,23 @@ ParallelCoroScheduler::TaskGroupHandle ParallelCoroScheduler::ScheduleTaskGroup(
 }
 
 Result<TaskStatus> ParallelCoroScheduler::WaitTaskGroup(TaskGroupHandle& handle) const {
+  if (!handle.future.valid()) {
+    return Status::Invalid(
+        "ParallelCoroScheduler: the task group was waited for already");
+  }
   return handle.future.get();
 }
 
 void ParallelCoroScheduler::CancelTaskGroup(const TaskGroupHandle& handle) const {
   if (handle.cancellation != nullptr) {
     handle.cancellation->Cancel();
+  }
+}
+
+void ParallelCoroScheduler::OnFirstFailure(const TaskGroupHandle& handle,
+                                           std::function<void()> hook) const {
+  if (handle.cancellation != nullptr) {
+    handle.cancellation->OnFirstFailure(std::move(hook));
   }
 }
 

@@ -123,12 +123,23 @@ NaiveParallelScheduler::TaskGroupHandle NaiveParallelScheduler::ScheduleTaskGrou
 }
 
 Result<TaskStatus> NaiveParallelScheduler::WaitTaskGroup(TaskGroupHandle& handle) const {
+  if (!handle.future.valid()) {
+    return Status::Invalid(
+        "NaiveParallelScheduler: the task group was waited for already");
+  }
   return handle.future.get();
 }
 
 void NaiveParallelScheduler::CancelTaskGroup(const TaskGroupHandle& handle) const {
   if (handle.cancellation != nullptr) {
     handle.cancellation->Cancel();
+  }
+}
+
+void NaiveParallelScheduler::OnFirstFailure(const TaskGroupHandle& handle,
+                                            std::function<void()> hook) const {
+  if (handle.cancellation != nullptr) {
+    handle.cancellation->OnFirstFailure(std::move(hook));
   }
 }
 

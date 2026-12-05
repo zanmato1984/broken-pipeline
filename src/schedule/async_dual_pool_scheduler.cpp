@@ -225,6 +225,10 @@ AsyncDualPoolScheduler::TaskGroupHandle AsyncDualPoolScheduler::ScheduleTaskGrou
 }
 
 Result<TaskStatus> AsyncDualPoolScheduler::WaitTaskGroup(TaskGroupHandle& handle) const {
+  if (!handle.future.valid()) {
+    return Status::Invalid(
+        "AsyncDualPoolScheduler: the task group was waited for already");
+  }
   try {
     return std::move(handle.future).get();
   } catch (const std::exception& e) {
@@ -235,6 +239,13 @@ Result<TaskStatus> AsyncDualPoolScheduler::WaitTaskGroup(TaskGroupHandle& handle
 void AsyncDualPoolScheduler::CancelTaskGroup(const TaskGroupHandle& handle) const {
   if (handle.cancellation != nullptr) {
     handle.cancellation->Cancel();
+  }
+}
+
+void AsyncDualPoolScheduler::OnFirstFailure(const TaskGroupHandle& handle,
+                                            std::function<void()> hook) const {
+  if (handle.cancellation != nullptr) {
+    handle.cancellation->OnFirstFailure(std::move(hook));
   }
 }
 

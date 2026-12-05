@@ -52,6 +52,12 @@ earlier tags predate it.
 - `AsyncDualPoolScheduler` sent every step through a Folly executor's queue. Up to 16
   `Continue` steps now run in place. Per batch through `RunPipeline` at dop 4 (M4
   Max): 1557 ns before, 135 ns now.
+- Two threads waiting for a `SequentialCoroScheduler` group without task instances
+  could read its result before it was set; the continuation of such a group also ran
+  outside the engine, alongside a task instance of another group. It now completes on
+  the engine.
+- Waiting twice for a `NaiveParallelScheduler` or `ParallelCoroScheduler` group was
+  undefined behavior (`std::future::get` on an invalid future). It is now an error.
 
 ### Changed
 
@@ -68,14 +74,17 @@ earlier tags predate it.
 ### Added
 
 - `bp::schedule::RunPipeline` runs a compiled pipeline's task groups in protocol
-  order on any of the four schedulers. A backend that fails cancels the group running
-  at the time (which may be waiting for its data), and its error is what the run
-  returns; a `CancellationToken`, which several runs may share, stops runs from
-  another thread; backends still running are cancelled and waited for before it
-  returns. The Arrow example uses it.
-- `benchmarks/scheduler_overhead.cpp`: each scheduler's cost per batch through
-  `RunPipeline`.
-- `CancelTaskGroup` on every scheduler, and a `bp::schedule::PipelineExec` alias.
+  order on any of the four schedulers. It reports the first failure to happen, as it
+  happens (`OnFirstFailure`): a failure that one causes is not reported instead, even
+  if its group ends sooner. A backend that fails cancels the group running at the time
+  (which may be waiting for its data), and its error is what the run returns; a
+  `CancellationToken`, which several runs may share, stops runs from another thread;
+  backends still running are cancelled and waited for before it returns. The Arrow
+  example uses it.
+- `benchmarks/scheduler_overhead.cpp`: each scheduler's cost through `RunPipeline`
+  per batch, per batch that blocks, and per run.
+- `CancelTaskGroup` and `OnFirstFailure` on every scheduler, and a
+  `bp::schedule::PipelineExec` alias.
 - A randomized contract test of both runtimes: random pipelines whose operators check
   their per-lane contract on every call.
 - CI runs the full Arrow + Folly suite under ASan and UBSan too, and under TSan for

@@ -465,6 +465,11 @@ All four schedulers give a task group the same error semantics:
   otherwise a long-running group keeps no per-step history.
 - `CancelTaskGroup(handle)` cancels a scheduled group from any thread the same way
   (the group then ends `Cancelled()` unless a task failed); wait for it afterwards.
+- `OnFirstFailure(handle, hook)` calls `hook` as soon as a task instance of the group
+  fails, before the group ends (`RunPipeline` uses it, see below).
+- A group is waited for once: waiting for it again returns an error.
+  `SequentialCoroScheduler` lets any number of threads wait and returns the result to
+  each.
 - Destroying a handle without waiting for it cancels its group. With
   `NaiveParallelScheduler`, `ParallelCoroScheduler` and `SequentialCoroScheduler` the
   destructor then waits until no thread runs the group's tasks; with
@@ -474,7 +479,10 @@ Running a whole pipeline: `bp::schedule::RunPipeline(scheduler, exec, task_ctx)`
 `run_pipeline.h`) works with any of the four schedulers. It starts the sink's backend,
 runs each pipelinexe in turn (its sources' backends started, their frontends run, the
 stage run, the backends waited for), runs the sink's frontends, and waits for the sink's
-backend. It stops at the first group that does not finish and returns its result. A
+backend. It stops once a group fails or ends otherwise, and returns the result of the
+first failure to happen, in time: say a stage fails while one of its lanes is still in
+a long step, and meanwhile a backend fails because the stage stopped feeding it; the
+backend's group ends first, but the stage's error is returned. A
 backend that fails while another group runs (for example a stage blocked on the data
 that backend was to fetch) cancels that group, and the backend's error is returned,
 not the `Cancelled()` of a group the run cancelled because of it; each backend is
@@ -492,16 +500,23 @@ service, say) keeps a successful run from returning.
 
 Overhead: `benchmarks/scheduler_overhead.cpp` (configure with both
 `-DBROKEN_PIPELINE_BUILD_SCHEDULE=ON` and `-DBROKEN_PIPELINE_BUILD_BENCHMARKS=ON`) runs
-a source, one pipe and a sink at dop 4 with `RunPipeline` on each scheduler, and
-reports wall time per batch of a lane. That includes the runtime's own ~21 ns (see
-`PipeExec` above). On an Apple M4 Max (Release, Apple Clang):
+pipelines at dop 4 with `RunPipeline` on each scheduler and reports three costs: per
+batch flowing from a source through one pipe into a sink (per lane, including the
+runtime's own ~21 ns, see `PipeExec` above); per batch whose sink blocks once, on a
+resumer that has fired already (a round trip through an awaiter); and per run of a
+pipeline with one batch per lane and a source backend (the fixed cost of a
+`RunPipeline`). On an Apple M4 Max (Release, Apple Clang):
 
-| scheduler | ns per batch |
-|---|---|
-| `AsyncDualPoolScheduler` | 135 |
-| `NaiveParallelScheduler` | 50 |
-| `ParallelCoroScheduler` | 66 |
-| `SequentialCoroScheduler` | 187 |
+| scheduler | ns per batch | ns per blocked batch | µs per run |
+|---|---|---|---|
+| `AsyncDualPoolScheduler` | 133 | 3900 | 52 |
+| `NaiveParallelScheduler` | 47 | 1300 | 52 |
+| `ParallelCoroScheduler` | 64 | 1400 | 70 |
+| `SequentialCoroScheduler` | 188 | 1100 | 19 |
+
+So a step costs tens of nanoseconds, but a block costs microseconds, and so does a
+run: an operator that blocks per batch, or a host that runs many tiny pipelines, pays
+for it. Batches of thousands of rows make both negligible.
 
 `NaiveParallelScheduler` gives each lane a thread that steps it in a loop.
 `AsyncDualPoolScheduler` shares its pools between groups and pays for a trip through

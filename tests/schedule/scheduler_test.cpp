@@ -1314,4 +1314,202 @@ TYPED_TEST(ScheduleTest, DroppingAHandleCancelsItsGroup) {
   EXPECT_TRUE(freed.expired());
 }
 
+// --- Failures are reported in the order they happen ---------------------------------
+
+/// What `FailsWhileALaneIsBusy` and `FailsWhenTheStageDid` share.
+struct RootCause {
+  /// SequentialCoro runs one task instance at a time, so lane 1 cannot stay in a step
+  /// while the others run: it blocks instead, which the stage's cancellation ends after
+  /// the backend's next step.
+  bool sequential;
+  std::atomic<bool> lane1_busy = false;
+  std::atomic<bool> stage_failed = false;
+  std::atomic<bool> backend_failed = false;
+};
+
+/// Lane 0 fails while lane 1 is still busy, and stays busy until the backend failed.
+class FailsWhileALaneIsBusy final : public SourceOp {
+ public:
+  explicit FailsWhileALaneIsBusy(RootCause& state) : state_(state) {}
+  PipelineSource Source() override {
+    return [this](const TaskContext& task_ctx, ThreadId lane) -> OpResult {
+      if (lane == 0) {
+        if (!state_.lane1_busy) {
+          return OpOutput::SourcePipeHasMore(Rows(0));
+        }
+        state_.stage_failed = true;
+        return Status::Invalid("the root cause");
+      }
+      state_.lane1_busy = true;
+      if (state_.sequential) {
+        ARROW_ASSIGN_OR_RAISE(auto resumer, task_ctx.resumer_factory());
+        return OpOutput::Blocked(std::move(resumer));
+      }
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (!state_.backend_failed && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      std::this_thread::sleep_for(kShortSleep);
+      return OpOutput::Finished();
+    };
+  }
+
+ private:
+  RootCause& state_;
+};
+
+/// Its backend fails because the stage did (it stopped receiving data, say).
+class FailsWhenTheStageDid final : public SinkOp {
+ public:
+  explicit FailsWhenTheStageDid(RootCause& state) : state_(state) {}
+  PipelineSink Sink() override {
+    return [](const TaskContext&, ThreadId, std::optional<Batch>) -> OpResult {
+      return OpOutput::PipeSinkNeedsMore();
+    };
+  }
+  std::optional<TaskGroup> Backend() override {
+    Task task("Writer",
+              [this](const TaskContext&, TaskId) -> Result<TaskStatus> {
+                if (!state_.stage_failed) {
+                  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                  return TaskStatus::Continue();
+                }
+                if (!state_.sequential) {
+                  // Well after the stage's failure was recorded.
+                  std::this_thread::sleep_for(kShortSleep);
+                }
+                state_.backend_failed = true;
+                return Status::IOError("a consequence");
+              },
+              {TaskHint::Type::IO});
+    return TaskGroup("Writer", std::move(task), 1);
+  }
+
+ private:
+  RootCause& state_;
+};
+
+// The stage fails first, and the backend fails because of it; but the stage ends
+// last, once its busy lane is done. The run reports the stage's error: the failure
+// that happened first, not the group that ended first.
+TYPED_TEST(ScheduleTest, RunPipelineReportsTheFailureThatHappenedFirst) {
+  RootCause state{std::is_same_v<TypeParam, SequentialCoroSchedulerHolder>};
+  FailsWhileALaneIsBusy source(state);
+  FailsWhenTheStageDid sink(state);
+  Pipeline pipeline("RootCause", {{&source, {}}}, &sink);
+  auto exec = Compile(pipeline, 2);
+
+  TypeParam holder;
+  auto result = RunPipeline(holder.scheduler, exec, holder.scheduler.MakeTaskContext());
+  ASSERT_FALSE(result.ok()) << result->ToString();
+  EXPECT_EQ(result.status().message(), "the root cause");
+  EXPECT_TRUE(state.backend_failed);
+}
+
+// A scheduler calls `OnFirstFailure` hooks once, when the first task instance fails,
+// and at once for a hook registered after that; never for a group that finishes.
+TYPED_TEST(ScheduleTest, OnFirstFailureRunsOnceWhenATaskFails) {
+  TypeParam holder;
+  std::atomic<bool> fail = false;
+  Task task("FailOnRequest", [&fail](const TaskContext&, TaskId) -> Result<TaskStatus> {
+    if (!fail) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      return TaskStatus::Continue();
+    }
+    return Status::Invalid("failed");
+  });
+  auto handle = holder.scheduler.ScheduleTaskGroup(
+      TaskGroup("FailOnRequest", std::move(task), 3), holder.scheduler.MakeTaskContext());
+  std::atomic<int> before = 0;
+  holder.scheduler.OnFirstFailure(handle, [&before] { ++before; });
+  fail = true;
+  ASSERT_FALSE(holder.scheduler.WaitTaskGroup(handle).ok());
+  EXPECT_EQ(before, 1);
+  int after = 0;
+  holder.scheduler.OnFirstFailure(handle, [&after] { ++after; });
+  EXPECT_EQ(after, 1);
+
+  Task finish("Finish", [](const TaskContext&, TaskId) -> Result<TaskStatus> {
+    return TaskStatus::Finished();
+  });
+  auto finished = holder.scheduler.ScheduleTaskGroup(
+      TaskGroup("Finish", std::move(finish), 3), holder.scheduler.MakeTaskContext());
+  int never = 0;
+  holder.scheduler.OnFirstFailure(finished, [&never] { ++never; });
+  ASSERT_OK(holder.scheduler.WaitTaskGroup(finished));
+  EXPECT_EQ(never, 0);
+}
+
+// Waiting for a group twice is an error (std::future::get would be undefined), except
+// on SequentialCoro, where any number of waits return the group's result.
+TYPED_TEST(ScheduleTest, WaitingTwiceIsAnErrorNotUndefined) {
+  TypeParam holder;
+  Task task("Finish", [](const TaskContext&, TaskId) -> Result<TaskStatus> {
+    return TaskStatus::Finished();
+  });
+  auto handle = holder.scheduler.ScheduleTaskGroup(
+      TaskGroup("Finish", std::move(task), 2), holder.scheduler.MakeTaskContext());
+  ASSERT_OK_AND_ASSIGN(auto first, holder.scheduler.WaitTaskGroup(handle));
+  EXPECT_TRUE(first.IsFinished());
+  auto second = holder.scheduler.WaitTaskGroup(handle);
+  if constexpr (std::is_same_v<TypeParam, SequentialCoroSchedulerHolder>) {
+    ASSERT_OK(second);
+    EXPECT_TRUE(second->IsFinished());
+  } else {
+    ASSERT_FALSE(second.ok());
+    EXPECT_TRUE(second.status().IsInvalid()) << second.status().ToString();
+  }
+}
+
+// A SequentialCoro group without task instances completes on the engine: its
+// continuation runs once, not while a task instance of another group runs, and every
+// thread waiting for it gets its result. (Each waiter used to finalize it itself; the
+// second read an empty result while the first ran the continuation.)
+TEST(SequentialCoroTest, AGroupWithoutTasksCompletesOnTheEngine) {
+  SequentialCoroScheduler scheduler;
+  std::atomic<bool> in_task = false;
+  Task busy("Busy", [&in_task](const TaskContext&, TaskId) -> Result<TaskStatus> {
+    in_task = true;
+    std::this_thread::sleep_for(kShortSleep);
+    in_task = false;
+    return TaskStatus::Finished();
+  });
+  auto busy_handle = scheduler.ScheduleTaskGroup(TaskGroup("Busy", std::move(busy), 1),
+                                                 scheduler.MakeTaskContext());
+  std::thread driver([&] { ASSERT_OK(scheduler.WaitTaskGroup(busy_handle)); });
+  while (!in_task) {
+    std::this_thread::yield();
+  }
+
+  std::atomic<int> runs = 0;
+  std::atomic<bool> overlapped = false;
+  Continuation cont("Cont", [&](const TaskContext&) -> Result<TaskStatus> {
+    overlapped = overlapped || in_task;
+    ++runs;
+    std::this_thread::sleep_for(kShortSleep);  // the other waiter arrives meanwhile
+    return Status::Invalid("from the continuation");
+  });
+  Task none("None", [](const TaskContext&, TaskId) -> Result<TaskStatus> {
+    return TaskStatus::Finished();
+  });
+  auto handle = scheduler.ScheduleTaskGroup(
+      TaskGroup("NoTasks", std::move(none), 0, std::move(cont)),
+      scheduler.MakeTaskContext());
+  std::vector<Result<TaskStatus>> results(3, Status::UnknownError("did not wait"));
+  std::vector<std::thread> waiters;
+  for (auto& result : results) {
+    waiters.emplace_back([&, &out = result] { out = scheduler.WaitTaskGroup(handle); });
+  }
+  for (auto& waiter : waiters) {
+    waiter.join();
+  }
+  driver.join();
+  EXPECT_EQ(runs, 1);
+  EXPECT_FALSE(overlapped);
+  for (const auto& result : results) {
+    ASSERT_FALSE(result.ok());
+    EXPECT_EQ(result.status().message(), "from the continuation");
+  }
+}
+
 }  // namespace bp::schedule::test

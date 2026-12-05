@@ -69,11 +69,37 @@ class GroupCancellation {
   }
 
   /// @brief Records that task `task_id` failed, then cancels the group. The first task
-  /// to fail is the one whose error the group reports (see `FinishTaskGroup`).
+  /// to fail is the one whose error the group reports (see `FinishTaskGroup`); its
+  /// failure runs the hooks of `OnFirstFailure()` first.
   void Fail(TaskId task_id) {
     TaskId none = kNoTask;
-    first_failure_.compare_exchange_strong(none, task_id, std::memory_order_acq_rel);
+    if (first_failure_.compare_exchange_strong(none, task_id,
+                                               std::memory_order_acq_rel)) {
+      std::vector<std::function<void()>> hooks;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        failed_ = true;
+        hooks.swap(failure_hooks_);
+      }
+      for (auto& hook : hooks) {
+        hook();
+      }
+    }
     Cancel();
+  }
+
+  /// @brief Runs `hook` once, when a task of the group first fails: on the thread that
+  /// records the failure, before the group is cancelled, or at once on this thread if
+  /// a task failed already. Never runs if no task fails.
+  void OnFirstFailure(std::function<void()> hook) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!failed_) {
+        failure_hooks_.push_back(std::move(hook));
+        return;
+      }
+    }
+    hook();
   }
 
   /// @brief The task that failed first, if any.
@@ -106,6 +132,9 @@ class GroupCancellation {
   std::atomic_bool cancelled_{false};
   std::atomic<TaskId> first_failure_{kNoTask};
   std::vector<std::function<void()>> interrupts_;
+  /// Set, under `mutex_`, once the first failure's hooks were taken.
+  bool failed_ = false;
+  std::vector<std::function<void()>> failure_hooks_;
 };
 
 /// @brief Runs one step of `task`, reporting a thrown exception as an error.
