@@ -58,9 +58,16 @@ earlier tags predate it.
 ### Added
 
 - `bp::schedule::RunPipeline` runs a compiled pipeline's task groups in protocol
-  order on any of the four schedulers, and cancels running backends when a group
-  fails. The Arrow example uses it.
+  order on any of the four schedulers. A backend that fails cancels the group running
+  at the time (which may be waiting for its data); a `CancellationToken` stops a run
+  from another thread; backends still running are cancelled and waited for before it
+  returns. The Arrow example uses it.
 - `CancelTaskGroup` on every scheduler, and a `bp::schedule::PipelineExec` alias.
+- A randomized contract test of both runtimes: random pipelines whose operators check
+  their per-lane contract on every call.
+- CI runs the full Arrow + Folly suite under ASan and UBSan too, and under TSan for
+  every scheduler but the Folly-based `AsyncDualPool`. Typed tests are named after
+  their scheduler and runtime.
 - A dependency-free benchmark of both runtimes' per-batch overhead
   (`-DBROKEN_PIPELINE_BUILD_BENCHMARKS=ON`), and a macOS CI job (Apple Clang, release)
   that runs it.

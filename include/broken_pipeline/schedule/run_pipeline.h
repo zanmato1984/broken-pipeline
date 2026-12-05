@@ -21,57 +21,230 @@
 #include "traits.h"
 
 #include <cstddef>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
 #include <utility>
 #include <vector>
 
 namespace bp::schedule {
 
 namespace detail {
-
-/// @brief Backend task groups that run alongside the rest of a pipeline. Those still
-/// running when the pipeline stops early are cancelled and waited for.
 template <typename Scheduler>
-class RunningBackends {
+class PipelineRun;
+}  // namespace detail
+
+/// @brief Stops a `RunPipeline` from another thread (a query abort, a satisfied
+/// `LIMIT`).
+///
+/// Copies share one token. Once cancelled, a token stays cancelled: a run started with
+/// it returns `TaskStatus::Cancelled()` at once.
+class CancellationToken {
  public:
-  using Handle = typename Scheduler::TaskGroupHandle;
+  CancellationToken() : state_(std::make_shared<State>()) {}
 
-  explicit RunningBackends(Scheduler& scheduler) : scheduler_(scheduler) {}
-  RunningBackends(const RunningBackends&) = delete;
-  RunningBackends& operator=(const RunningBackends&) = delete;
-
-  ~RunningBackends() {
-    for (auto& handle : handles_) {
-      scheduler_.CancelTaskGroup(handle);
-    }
-    for (auto& handle : handles_) {
-      (void)scheduler_.WaitTaskGroup(handle);
+  /// @brief Cancels the run using this token, if any: the group it waits for is
+  /// cancelled, and it returns `Cancelled()` (or an error a group reported first)
+  /// once the backends still running are cancelled and waited for. Thread-safe.
+  void Cancel() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->cancelled = true;
+    if (state_->current) {
+      state_->current();
     }
   }
 
-  /// @brief Starts `group`; returns its position, for `WaitFrom`.
-  std::size_t Start(const TaskGroup& group, const TaskContext& task_ctx) {
-    handles_.push_back(scheduler_.ScheduleTaskGroup(group, task_ctx));
-    return handles_.size() - 1;
-  }
-
-  /// @brief Waits, in start order, for the backends started at `first` or later and
-  /// forgets them. Stops at the first that does not finish and returns its result (the
-  /// others are cancelled later, with the rest); returns `Finished()` otherwise.
-  Result<TaskStatus> WaitFrom(std::size_t first) {
-    while (handles_.size() > first) {
-      auto handle = std::move(handles_[first]);
-      handles_.erase(handles_.begin() + static_cast<std::ptrdiff_t>(first));
-      auto result = scheduler_.WaitTaskGroup(handle);
-      if (!result.ok() || !result->IsFinished()) {
-        return result;
-      }
-    }
-    return TaskStatus::Finished();
+  bool IsCancelled() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->cancelled;
   }
 
  private:
+  struct State {
+    std::mutex mutex;
+    bool cancelled = false;
+    /// Cancels the group the run waits for at the moment.
+    std::function<void()> current;
+  };
+
+  /// Makes `current` what `Cancel()` stops, running it at once if cancelled already.
+  /// Holding the lock while calling `current` lets the run clear it before the group
+  /// it refers to goes away.
+  void SetCurrent(std::function<void()> current) const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (state_->cancelled && current) {
+      current();
+    }
+    state_->current = std::move(current);
+  }
+
+  template <typename Scheduler>
+  friend class detail::PipelineRun;
+
+  std::shared_ptr<State> state_;
+};
+
+namespace detail {
+
+/// @brief Calls an operator hook (`Frontend()`, `Backend()`, `Source()`, ...),
+/// reporting a thrown exception as an error, as the schedulers do for tasks.
+template <typename Fn>
+auto CallHook(Fn&& fn) -> Result<decltype(fn())> {
+  try {
+    return fn();
+  } catch (const std::exception& e) {
+    return Status::UnknownError("RunPipeline: operator hook threw: ", e.what());
+  } catch (...) {
+    return Status::UnknownError("RunPipeline: operator hook threw a non-std exception");
+  }
+}
+
+/// @brief One run of `RunPipeline`: its backends, and what stops it.
+///
+/// Each backend is waited for by a thread of its own, so that a backend that fails
+/// while another group runs (which may be blocked on the data the backend was to
+/// deliver) cancels that group at once. Backends still running when the run ends are
+/// cancelled and waited for.
+template <typename Scheduler>
+class PipelineRun {
+ public:
+  using Result = bp::schedule::Result<TaskStatus>;
+
+  PipelineRun(Scheduler& scheduler, const TaskContext& task_ctx, CancellationToken cancel)
+      : scheduler_(scheduler), task_ctx_(task_ctx), cancel_(std::move(cancel)) {}
+
+  PipelineRun(const PipelineRun&) = delete;
+  PipelineRun& operator=(const PipelineRun&) = delete;
+
+  ~PipelineRun() {
+    for (auto& backend : backends_) {
+      if (backend->watcher.joinable()) {
+        scheduler_.CancelTaskGroup(backend->handle);
+      }
+    }
+    for (auto& backend : backends_) {
+      if (backend->watcher.joinable()) {
+        backend->watcher.join();
+      }
+    }
+  }
+
+  std::size_t NumBackends() const { return backends_.size(); }
+
+  void StartBackend(const TaskGroup& group) {
+    auto backend =
+        std::make_unique<Backend>(scheduler_.ScheduleTaskGroup(group, task_ctx_));
+    Backend* watched = backend.get();
+    backends_.push_back(std::move(backend));
+    watched->watcher = std::thread([this, watched] {
+      auto result = scheduler_.WaitTaskGroup(watched->handle);
+      const bool finished = result.ok() && result->IsFinished();
+      std::lock_guard<std::mutex> lock(mutex_);
+      watched->result = std::move(result);
+      if (!finished) {
+        backend_failed_ = true;
+        if (current_) {
+          current_();
+        }
+      }
+    });
+  }
+
+  /// @brief Runs `group` to its end. Returns what `RunPipeline` returns if the run
+  /// stops there, else nullopt.
+  std::optional<Result> Run(const TaskGroup& group) {
+    auto handle = scheduler_.ScheduleTaskGroup(group, task_ctx_);
+    auto result =
+        WaitCancellable([this, &handle] { scheduler_.CancelTaskGroup(handle); },
+                        [this, &handle] { return scheduler_.WaitTaskGroup(handle); });
+    return Check(std::move(result));
+  }
+
+  /// @brief Waits, in start order, for the backends started at `first` or later.
+  /// Returns what `RunPipeline` returns if the run stops, else nullopt.
+  std::optional<Result> WaitBackendsFrom(std::size_t first) {
+    while (backends_.size() > first) {
+      Backend& backend = *backends_[first];
+      auto result = WaitCancellable(
+          [this, &backend] { scheduler_.CancelTaskGroup(backend.handle); },
+          [this, &backend] {
+            backend.watcher.join();
+            std::lock_guard<std::mutex> lock(mutex_);
+            return *backend.result;
+          });
+      if (auto stop = Check(std::move(result))) {
+        return stop;
+      }
+      backends_.erase(backends_.begin() + static_cast<std::ptrdiff_t>(first));
+    }
+    return std::nullopt;
+  }
+
+ private:
+  struct Backend {
+    explicit Backend(typename Scheduler::TaskGroupHandle group_handle)
+        : handle(std::move(group_handle)) {}
+
+    typename Scheduler::TaskGroupHandle handle;
+    std::thread watcher;
+    /// Set by the watcher once the backend is done.
+    std::optional<Result> result;
+  };
+
+  /// Waits with `wait`, while a failing backend or the token cancels with `cancel`
+  /// (at once if either already happened).
+  template <typename CancelFn, typename WaitFn>
+  Result WaitCancellable(CancelFn cancel, WaitFn wait) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (backend_failed_) {
+        cancel();
+      }
+      current_ = cancel;
+    }
+    cancel_.SetCurrent(cancel);
+    auto result = wait();
+    cancel_.SetCurrent(nullptr);
+    std::lock_guard<std::mutex> lock(mutex_);
+    current_ = nullptr;
+    return result;
+  }
+
+  /// What `RunPipeline` returns if the run stops after a group ended with `result`.
+  std::optional<Result> Check(Result result) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (backend_failed_) {
+        for (const auto& backend : backends_) {
+          const auto& failure = backend->result;
+          if (failure.has_value() && !(failure->ok() && (*failure)->IsFinished())) {
+            return *failure;
+          }
+        }
+      }
+    }
+    if (!result.ok() || !result->IsFinished()) {
+      return result;
+    }
+    if (cancel_.IsCancelled()) {
+      return Result(TaskStatus::Cancelled());
+    }
+    return std::nullopt;
+  }
+
   Scheduler& scheduler_;
-  std::vector<Handle> handles_;
+  const TaskContext& task_ctx_;
+  CancellationToken cancel_;
+
+  std::mutex mutex_;
+  bool backend_failed_ = false;
+  /// Cancels the group being waited for, if any.
+  std::function<void()> current_;
+  /// Started and not yet waited for, in start order.
+  std::vector<std::unique_ptr<Backend>> backends_;
 };
 
 }  // namespace detail
@@ -88,65 +261,69 @@ class RunningBackends {
 ///
 /// Returns `TaskStatus::Finished()` once every group has finished. Stops at the first
 /// group that fails or ends otherwise (for example `Cancelled()`) and returns its
-/// result, after cancelling the backends still running and waiting for them.
+/// result. A backend that fails while other groups run cancels the group being waited
+/// for at the time (which may be blocked on the data the backend was to deliver), and
+/// the backend's result is returned. `cancel` stops the run from another thread.
+/// Either way, the backends still running are cancelled and waited for before
+/// `RunPipeline` returns. An exception thrown by an operator hook it calls
+/// (`SourceOp::Frontend()`, `Backend()`, `Source()`, ...) becomes an error.
+///
+/// Each backend is waited for by a thread `RunPipeline` starts for it.
 ///
 /// `Scheduler` is any scheduler of `bp::schedule` (or one with the same
-/// `ScheduleTaskGroup`, `WaitTaskGroup` and `CancelTaskGroup` members). A host that
-/// needs another policy (overlapping pipelinexes, its own error handling) can follow
-/// the same order with those members.
+/// `ScheduleTaskGroup`, `WaitTaskGroup` and `CancelTaskGroup` members, waiting and
+/// cancelling being safe from different threads). A host that needs another policy
+/// (overlapping pipelinexes, its own error handling) can follow the same order with
+/// those members.
 template <typename Scheduler>
 Result<TaskStatus> RunPipeline(Scheduler& scheduler, const PipelineExec& exec,
-                               const TaskContext& task_ctx) {
-  // Runs a group to its end; a result other than `Finished()` ends the pipeline.
-  auto run = [&](const TaskGroup& group) {
-    auto handle = scheduler.ScheduleTaskGroup(group, task_ctx);
-    return scheduler.WaitTaskGroup(handle);
-  };
-  auto finished = [](const Result<TaskStatus>& result) {
-    return result.ok() && result->IsFinished();
-  };
-
-  detail::RunningBackends<Scheduler> backends(scheduler);
+                               const TaskContext& task_ctx,
+                               const CancellationToken& cancel = CancellationToken()) {
+  if (cancel.IsCancelled()) {
+    return TaskStatus::Cancelled();
+  }
+  detail::PipelineRun<Scheduler> run(scheduler, task_ctx, cancel);
   if (exec.Sink().backend.has_value()) {
-    backends.Start(*exec.Sink().backend, task_ctx);
+    run.StartBackend(*exec.Sink().backend);
   }
   for (const auto& pipelinexe : exec.Pipelinexes()) {
-    const auto sources = pipelinexe.SourceExecs();
-    std::size_t first_source_backend = static_cast<std::size_t>(-1);
-    for (const auto& source : sources) {
+    auto sources = detail::CallHook([&] { return pipelinexe.SourceExecs(); });
+    if (!sources.ok()) {
+      return sources.status();
+    }
+    const auto first_source_backend = run.NumBackends();
+    for (const auto& source : *sources) {
       if (source.backend.has_value()) {
-        const auto position = backends.Start(*source.backend, task_ctx);
-        if (first_source_backend == static_cast<std::size_t>(-1)) {
-          first_source_backend = position;
-        }
+        run.StartBackend(*source.backend);
       }
     }
-    for (const auto& source : sources) {
+    for (const auto& source : *sources) {
       for (const auto& group : source.frontend) {
-        auto result = run(group);
-        if (!finished(result)) {
-          return result;
+        if (auto stop = run.Run(group)) {
+          return *stop;
         }
       }
     }
-    auto result = run(pipelinexe.PipeExec().TaskGroup());
-    if (!finished(result)) {
-      return result;
+    auto group = detail::CallHook([&] { return pipelinexe.PipeExec().TaskGroup(); });
+    if (!group.ok()) {
+      return group.status();
     }
-    if (first_source_backend != static_cast<std::size_t>(-1)) {
-      result = backends.WaitFrom(first_source_backend);
-      if (!finished(result)) {
-        return result;
-      }
+    if (auto stop = run.Run(*group)) {
+      return *stop;
+    }
+    if (auto stop = run.WaitBackendsFrom(first_source_backend)) {
+      return *stop;
     }
   }
   for (const auto& group : exec.Sink().frontend) {
-    auto result = run(group);
-    if (!finished(result)) {
-      return result;
+    if (auto stop = run.Run(group)) {
+      return *stop;
     }
   }
-  return backends.WaitFrom(0);
+  if (auto stop = run.WaitBackendsFrom(0)) {
+    return *stop;
+  }
+  return TaskStatus::Finished();
 }
 
 }  // namespace bp::schedule

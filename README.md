@@ -470,8 +470,14 @@ Running a whole pipeline: `bp::schedule::RunPipeline(scheduler, exec, task_ctx)`
 `run_pipeline.h`) works with any of the four schedulers. It starts the sink's backend,
 runs each pipelinexe in turn (its sources' backends started, their frontends run, the
 stage run, the backends waited for), runs the sink's frontends, and waits for the sink's
-backend. It stops at the first group that does not finish, cancels the backends still
-running, waits for them, and returns that group's result.
+backend. It stops at the first group that does not finish and returns its result. A
+backend that fails while another group runs (for example a stage blocked on the data
+that backend was to fetch) cancels that group, and the backend's error is returned;
+each backend is waited for by a thread of its own so that this happens at once. A
+`CancellationToken` passed as the last argument stops the run from another thread (a
+query abort, a satisfied `LIMIT`): the run returns `Cancelled()`. In every case the
+backends still running are cancelled and waited for before `RunPipeline` returns, and
+an exception thrown by an operator hook it calls becomes an error.
 
 Minimal usage:
 
@@ -552,8 +558,18 @@ CI (`.github/workflows/ci.yml`) checks formatting with clang-format 17; runs the
 tests with GCC, with Clang under AddressSanitizer and UndefinedBehaviorSanitizer, and
 with Clang under ThreadSanitizer, and with Apple Clang on macOS in Release, which also
 runs the benchmark (the Clang builds with `-Werror`); builds `tests/install-consumer`
-against the installed package; and runs the full suite and the system-Arrow example in
-the conda environment.
+against the installed package; and runs the full suite in the conda environment three
+times: plain (with the system-Arrow example), under AddressSanitizer and
+UndefinedBehaviorSanitizer, and under ThreadSanitizer. Folly is not built with TSan, so
+the TSan run leaves out the tests on Folly executors (`AsyncDualPool`, `FutureAwaiter`);
+the other three schedulers and `RunPipeline` on them run in full. Typed tests are named
+after their runtime and scheduler (`ScheduleTest/ParallelCoro.X`), so a `--gtest_filter`
+picks them.
+
+The core tests include a randomized contract test (`tests/core/contract_fuzz_test.cpp`):
+thousands of random pipelines (shared pipes, implicit sources, several stages, dop 1-4)
+whose operators check on every call the per-lane contract the runtimes promise them,
+driven by a simulated scheduler that steps lanes and fires resumers in random order.
 
 ## License
 

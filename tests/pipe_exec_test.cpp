@@ -33,6 +33,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -522,12 +523,16 @@ class ScriptedSink final : public SinkOp {
 using PipelineExec = bp::PipelineExec<Traits>;
 
 struct LegacyPipeExecRunner {
+  static constexpr const char* kName = "PipeExec";
+
   static TaskGroup MakeTaskGroup(const PipelineExec& exec, std::size_t idx) {
     return exec.Pipelinexes()[idx].PipeExec().TaskGroup();
   }
 };
 
 struct CoroPipeExecRunner {
+  static constexpr const char* kName = "PipeExecCoro";
+
   static TaskGroup MakeTaskGroup(const PipelineExec& exec, std::size_t idx) {
     return exec.Pipelinexes()[idx].PipeExecCoro().TaskGroup();
   }
@@ -623,7 +628,29 @@ class PipeExecTest : public ::testing::Test {
   }
 };
 
-TYPED_TEST_SUITE(PipeExecTest, PipeExecTestTypes);
+/// Names each typed test after its runtime and scheduler, as in
+/// `PipeExecTest/PipeExecCoro_AsyncDualPool.X`, so that a filter can select them (the
+/// sanitizer CI does).
+struct PipeExecTestNames {
+  template <typename Param>
+  static std::string GetName(int) {
+    using Scheduler = typename Param::Scheduler;
+    std::string scheduler;
+    if constexpr (std::is_same_v<Scheduler, AsyncDualPoolScheduler>) {
+      scheduler = "AsyncDualPool";
+    } else if constexpr (std::is_same_v<Scheduler, NaiveParallelScheduler>) {
+      scheduler = "NaiveParallel";
+    } else if constexpr (std::is_same_v<Scheduler, ParallelCoroScheduler>) {
+      scheduler = "ParallelCoro";
+    } else {
+      static_assert(std::is_same_v<Scheduler, SequentialCoroScheduler>);
+      scheduler = "SequentialCoro";
+    }
+    return std::string(Param::Runner::kName) + "_" + scheduler;
+  }
+};
+
+TYPED_TEST_SUITE(PipeExecTest, PipeExecTestTypes, PipeExecTestNames);
 
 TYPED_TEST(PipeExecTest, EmptySourceFinishesWithoutCallingSink) {
   std::vector<Trace> traces;

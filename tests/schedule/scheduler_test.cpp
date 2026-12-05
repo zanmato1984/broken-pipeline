@@ -88,7 +88,25 @@ class ScheduleTest : public ::testing::Test {
 using SchedulerTypes =
     ::testing::Types<AsyncDualPoolSchedulerHolder, NaiveParallelSchedulerHolder,
                      ParallelCoroSchedulerHolder, SequentialCoroSchedulerHolder>;
-TYPED_TEST_SUITE(ScheduleTest, SchedulerTypes);
+
+/// Names each typed test after its scheduler, as in `ScheduleTest/AsyncDualPool.X`, so
+/// that a filter can select the schedulers to run (the sanitizer CI does).
+struct SchedulerNames {
+  template <typename SchedulerHolder>
+  static std::string GetName(int) {
+    if constexpr (std::is_same_v<SchedulerHolder, AsyncDualPoolSchedulerHolder>) {
+      return "AsyncDualPool";
+    } else if constexpr (std::is_same_v<SchedulerHolder, NaiveParallelSchedulerHolder>) {
+      return "NaiveParallel";
+    } else if constexpr (std::is_same_v<SchedulerHolder, ParallelCoroSchedulerHolder>) {
+      return "ParallelCoro";
+    } else {
+      static_assert(std::is_same_v<SchedulerHolder, SequentialCoroSchedulerHolder>);
+      return "SequentialCoro";
+    }
+  }
+};
+TYPED_TEST_SUITE(ScheduleTest, SchedulerTypes, SchedulerNames);
 
 }  // namespace
 
@@ -1067,6 +1085,127 @@ TYPED_TEST(ScheduleTest, RunPipelineStopsAtTheFirstFailureAndCancelsBackends) {
     EXPECT_FALSE(entry.starts_with("implicit")) << entry;
     EXPECT_FALSE(entry.starts_with("sink frontend")) << entry;
   }
+}
+
+/// Blocks until the data its backend fetches has arrived; the backend fails instead of
+/// fetching it.
+class StarvedSource final : public SourceOp {
+ public:
+  PipelineSource Source() override {
+    return [this](const TaskContext& task_ctx, ThreadId) -> OpResult {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (resumer_ == nullptr) {
+        ARROW_ASSIGN_OR_RAISE(resumer_, task_ctx.resumer_factory());
+      }
+      if (resumer_->IsResumed()) {
+        return OpOutput::Finished();
+      }
+      return OpOutput::Blocked(resumer_);
+    };
+  }
+  std::optional<TaskGroup> Backend() override {
+    Task task("Fetch",
+              [](const TaskContext&, TaskId) -> Result<TaskStatus> {
+                std::this_thread::sleep_for(kShortSleep);  // the stage blocks first
+                return Status::IOError("fetch failed");
+              },
+              {TaskHint::Type::IO});
+    return TaskGroup("Fetch", std::move(task), 1);
+  }
+
+ private:
+  std::mutex mutex_;
+  std::shared_ptr<Resumer> resumer_;
+};
+
+// Without the backend's failure cancelling the stage, the stage waits forever for the
+// data; without cancelling the sink's backend, RunPipeline never returns either.
+TYPED_TEST(ScheduleTest, RunPipelineReportsABackendThatFailsWhileTheStageWaitsForIt) {
+  SharedLog log;
+  StarvedSource source;
+  LoggedSum sink(log, /*blocking_backend=*/true);
+  Pipeline pipeline("Starved", {{&source, {}}}, &sink);
+  auto exec = Compile(pipeline, 2);
+
+  TypeParam holder;
+  auto result = RunPipeline(holder.scheduler, exec, holder.scheduler.MakeTaskContext());
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.status().message(), "fetch failed");
+}
+
+/// Blocks forever on a resumer nothing resumes; counts its calls.
+class StuckSource final : public SourceOp {
+ public:
+  PipelineSource Source() override {
+    return [this](const TaskContext& task_ctx, ThreadId) -> OpResult {
+      ++calls;
+      ARROW_ASSIGN_OR_RAISE(auto resumer, task_ctx.resumer_factory());
+      return OpOutput::Blocked(std::move(resumer));
+    };
+  }
+  std::atomic<int> calls = 0;
+};
+
+TYPED_TEST(ScheduleTest, ACancelledTokenStopsARunningPipeline) {
+  SharedLog log;
+  StuckSource source;
+  LoggedSum sink(log, /*blocking_backend=*/true);
+  Pipeline pipeline("Stuck", {{&source, {}}}, &sink);
+  auto exec = Compile(pipeline, 2);
+
+  CancellationToken cancel;
+  std::thread canceller([&] {
+    while (source.calls < 2) {  // both lanes are blocked
+      std::this_thread::yield();
+    }
+    cancel.Cancel();
+  });
+  TypeParam holder;
+  auto result =
+      RunPipeline(holder.scheduler, exec, holder.scheduler.MakeTaskContext(), cancel);
+  canceller.join();
+  ASSERT_OK(result);
+  EXPECT_TRUE(result->IsCancelled()) << result->ToString();
+}
+
+TYPED_TEST(ScheduleTest, ATokenCancelledBeforeTheRunStartsNothing) {
+  SharedLog log;
+  StuckSource source;
+  LoggedSum sink(log, /*blocking_backend=*/true);
+  Pipeline pipeline("Stuck", {{&source, {}}}, &sink);
+  auto exec = Compile(pipeline, 2);
+
+  CancellationToken cancel;
+  cancel.Cancel();
+  TypeParam holder;
+  auto result =
+      RunPipeline(holder.scheduler, exec, holder.scheduler.MakeTaskContext(), cancel);
+  ASSERT_OK(result);
+  EXPECT_TRUE(result->IsCancelled()) << result->ToString();
+  EXPECT_EQ(source.calls, 0);
+  EXPECT_TRUE(log.Entries().empty());
+}
+
+/// A source whose `Frontend()` throws.
+class ThrowingFrontendSource final : public SourceOp {
+ public:
+  PipelineSource Source() override {
+    return [](const TaskContext&, ThreadId) -> OpResult { return OpOutput::Finished(); };
+  }
+  std::vector<TaskGroup> Frontend() override { throw std::runtime_error("no frontend"); }
+};
+
+TYPED_TEST(ScheduleTest, RunPipelineReportsAnOperatorHookThatThrows) {
+  SharedLog log;
+  ThrowingFrontendSource source;
+  LoggedSum sink(log, /*blocking_backend=*/true);
+  Pipeline pipeline("Throwing", {{&source, {}}}, &sink);
+  auto exec = Compile(pipeline, 1);
+
+  TypeParam holder;
+  auto result = RunPipeline(holder.scheduler, exec, holder.scheduler.MakeTaskContext());
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.status().message(), "RunPipeline: operator hook threw: no frontend");
 }
 
 }  // namespace bp::schedule::test

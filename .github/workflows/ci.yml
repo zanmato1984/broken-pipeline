@@ -114,15 +114,34 @@ jobs:
       - name: Benchmark
         run: ./build/benchmarks/broken-pipeline-step-overhead 200000
 
-  # Everything, including the Arrow/Folly schedule runtime, in the conda dev environment.
+  # Everything, including the Arrow/Folly schedule runtime, in the conda dev environment:
+  # plain, under AddressSanitizer and UndefinedBehaviorSanitizer, and under
+  # ThreadSanitizer. Folly is not built with TSan, so the TSan entry leaves out the
+  # tests that run on Folly executors (AsyncDualPool and FutureAwaiter), whose reports
+  # would come from uninstrumented Folly code; the other three schedulers run in full.
   full:
-    name: full (conda, Arrow + Folly)
+    name: full (conda, Arrow + Folly${{ matrix.suffix }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suffix: ""
+            sanitize: ""
+          - suffix: ", asan + ubsan"
+            sanitize: -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+          - suffix: ", tsan"
+            sanitize: -fsanitize=thread
+            gtest_filter: -*AsyncDualPool*:FutureAwaiterTest.*:CallbackResumerFutureTest.*
     defaults:
       run:
         shell: bash -el {0}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Narrow mmap randomization
+        if: matrix.sanitize != ''
+        run: sudo sysctl vm.mmap_rnd_bits=28
 
       - uses: mamba-org/setup-micromamba@v2
         with:
@@ -131,15 +150,23 @@ jobs:
           cache-environment: true
 
       - name: Configure
-        run: cmake --preset tests -DCMAKE_PREFIX_PATH="$CONDA_PREFIX"
+        run: >
+          cmake --preset tests -DCMAKE_PREFIX_PATH="$CONDA_PREFIX"
+          -DCMAKE_CXX_FLAGS="$CXXFLAGS ${{ matrix.sanitize }}"
+          -DCMAKE_EXE_LINKER_FLAGS="$LDFLAGS ${{ matrix.sanitize }}"
 
       - name: Build
         run: cmake --build --preset tests
 
+      # Leak checking stays with the core jobs: Folly keeps process-lifetime singletons.
       - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          GTEST_FILTER: ${{ matrix.gtest_filter || '*' }}
         run: ctest --preset tests --timeout 300 --repeat until-fail:3
 
       - name: Build and run the system-Arrow example
+        if: matrix.sanitize == ''
         run: |
           cmake -S examples/system-arrow -B build/example -G Ninja -DCMAKE_PREFIX_PATH="$CONDA_PREFIX"
           cmake --build build/example

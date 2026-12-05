@@ -16,6 +16,9 @@ include("${PROJECT_SOURCE_DIR}/cmake/testing.cmake")
 
 add_broken_pipeline_core_test(
   broken-pipeline-core-test "${CMAKE_CURRENT_SOURCE_DIR}/core/core_test.cpp")
+add_broken_pipeline_core_test(
+  broken-pipeline-core-contract-fuzz-test
+  "${CMAKE_CURRENT_SOURCE_DIR}/core/contract_fuzz_test.cpp")
 
 if(NOT BROKEN_PIPELINE_BUILD_SCHEDULE)
   return()

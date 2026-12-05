@@ -96,7 +96,8 @@ class AsyncDualPoolScheduler {
 
   /// @brief Schedule all tasks in a TaskGroup and return a handle for completion.
   ///
-  /// If `statuses` is non-null, per-task status traces are appended to it.
+  /// If `statuses` is non-null, per-task status traces are appended to it; it must
+  /// outlive the group (wait for the group before destroying it).
   TaskGroupHandle ScheduleTaskGroup(const TaskGroup& group, TaskContext task_ctx,
                                     std::vector<TaskStatus>* statuses = nullptr);
 
