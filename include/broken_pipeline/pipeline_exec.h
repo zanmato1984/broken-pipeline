@@ -105,6 +105,127 @@ OpResult<Traits> ProtocolViolation(const char* message) {
   }
 }
 
+/// @brief Adds `resumer` to the resumers a blocked task waits on, unless it is already
+/// there: channels may block on one shared resumer (for example a sink's per-lane
+/// backpressure), and an awaiter must count each resumer once.
+inline void AddResumer(std::vector<std::shared_ptr<Resumer>>& resumers,
+                       const std::shared_ptr<Resumer>& resumer) {
+  if (std::find(resumers.begin(), resumers.end(), resumer) == resumers.end()) {
+    resumers.push_back(resumer);
+  }
+}
+
+/// @brief Lets several channels of one stage share a pipe (fan-in into one operator).
+///
+/// Operators keep their state per lane, not per channel, so on each lane:
+/// - While a channel has output pending in a shared pipe (the pipe returned
+///   SOURCE_PIPE_HAS_MORE, BLOCKED, PIPE_YIELD or PIPE_YIELD_BACK and must be re-entered
+///   with no input), no other channel containing that pipe runs: it would feed the pipe
+///   a new batch before the pending output is out.
+/// - A shared pipe is drained once, after all of its inputs are exhausted: every channel
+///   reaching it while draining "arrives", and only the last arrival drains it and
+///   carries on downstream; the others finish there. `Compile` makes channels that share
+///   a pipe share every pipe after it, so it does not matter which channel carries on.
+///
+/// Both runtimes use it the same way. Each lane only touches its own entries.
+template <PipelineBreaker Traits>
+class SharedPipes {
+ public:
+  SharedPipes(const std::vector<typename Pipeline<Traits>::Channel>& channels,
+              std::size_t dop)
+      : ids_(channels.size()), shared_ids_(channels.size()) {
+    std::unordered_map<PipeOp<Traits>*, std::size_t> ids;
+    std::vector<std::unordered_set<const void*>> predecessors;
+    std::vector<std::size_t> num_channels;
+    for (std::size_t channel = 0; channel < channels.size(); ++channel) {
+      const auto& pipes = channels[channel].pipe_ops;
+      for (std::size_t position = 0; position < pipes.size(); ++position) {
+        auto [it, inserted] = ids.emplace(pipes[position], ids.size());
+        if (inserted) {
+          predecessors.emplace_back();
+          num_channels.push_back(0);
+        }
+        ids_[channel].push_back(it->second);
+        ++num_channels[it->second];
+        // An input of the pipe: the channel's own source, or the pipe before it (which,
+        // if shared, lets only one channel through when drained).
+        predecessors[it->second].insert(
+            position == 0 ? static_cast<const void*>(channels[channel].source_op)
+                          : static_cast<const void*>(pipes[position - 1]));
+      }
+    }
+    num_inputs_.reserve(predecessors.size());
+    for (const auto& inputs : predecessors) {
+      num_inputs_.push_back(inputs.size());
+    }
+    for (std::size_t channel = 0; channel < channels.size(); ++channel) {
+      for (auto id : ids_[channel]) {
+        if (num_channels[id] > 1) {
+          shared_ids_[channel].push_back(id);
+        }
+      }
+    }
+    holders_.assign(dop, std::vector<std::size_t>(num_inputs_.size(), kNone));
+    arrivals_.assign(dop, std::vector<std::size_t>(num_inputs_.size(), 0));
+  }
+
+  SharedPipes(const SharedPipes&) = delete;
+  SharedPipes& operator=(const SharedPipes&) = delete;
+
+  /// @brief Wraps `pipe`, channel `channel`'s pipe at `position`, to record whether it
+  /// has output pending for that channel. Pipes no other channel shares are returned
+  /// as they are.
+  PipelinePipe<Traits> Track(std::size_t channel, std::size_t position,
+                             PipelinePipe<Traits> pipe) {
+    const auto id = ids_[channel][position];
+    if (std::find(shared_ids_[channel].begin(), shared_ids_[channel].end(), id) ==
+        shared_ids_[channel].end()) {
+      return pipe;
+    }
+    return [this, channel, id, pipe = std::move(pipe)](
+               const TaskContext<Traits>& ctx, ThreadId lane,
+               std::optional<typename Traits::Batch> input) -> OpResult<Traits> {
+      auto result = pipe(ctx, lane, std::move(input));
+      if (result.ok()) {
+        const auto& out = result.ValueOrDie();
+        const bool pending = out.IsSourcePipeHasMore() || out.IsBlocked() ||
+                             out.IsPipeYield() || out.IsPipeYieldBack();
+        holders_[lane][id] = pending ? channel : kNone;
+      }
+      return result;
+    };
+  }
+
+  /// @brief Whether `channel` may run on `lane`: no other channel has output pending
+  /// in a pipe they share.
+  bool MayRun(std::size_t channel, ThreadId lane) const {
+    for (auto id : shared_ids_[channel]) {
+      const auto holder = holders_[lane][id];
+      if (holder != kNone && holder != channel) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// @brief Records that `channel`, draining on `lane`, delivered all of its input to
+  /// its pipe at `position`. Returns whether all inputs of the pipe have: the caller
+  /// then drains it and carries on downstream; otherwise the caller is done.
+  bool Arrive(std::size_t channel, std::size_t position, ThreadId lane) {
+    const auto id = ids_[channel][position];
+    return ++arrivals_[lane][id] == num_inputs_[id];
+  }
+
+ private:
+  static constexpr std::size_t kNone = static_cast<std::size_t>(-1);
+
+  std::vector<std::vector<std::size_t>> ids_;         // [channel][position]
+  std::vector<std::vector<std::size_t>> shared_ids_;  // [channel]
+  std::vector<std::size_t> num_inputs_;               // [pipe]
+  std::vector<std::vector<std::size_t>> holders_;     // [lane][pipe]
+  std::vector<std::vector<std::size_t>> arrivals_;    // [lane][pipe]
+};
+
 /// @brief Cancels the plan unless dismissed: armed around a task step, it turns an
 /// exception escaping an operator into cancellation (the exception still propagates).
 struct CancelUnlessDismissed {
@@ -175,26 +296,19 @@ class PipeExec {
    public:
     class Channel {
      public:
-      Channel(const typename Pipeline<Traits>::Channel& channel, SinkOp<Traits>* sink_op,
-              std::size_t dop, std::atomic_bool& cancelled)
-          : source_(channel.source_op->Source()),
+      Channel(std::size_t index, const typename Pipeline<Traits>::Channel& channel,
+              SinkOp<Traits>* sink_op, std::size_t dop,
+              detail::SharedPipes<Traits>& shared_pipes, std::atomic_bool& cancelled)
+          : index_(index),
+            source_(channel.source_op->Source()),
             pipes_(channel.pipe_ops.size()),
             sink_(sink_op->Sink()),
             thread_locals_(dop),
+            shared_pipes_(shared_pipes),
             cancelled_(cancelled) {
         for (std::size_t i = 0; i < channel.pipe_ops.size(); ++i) {
-          pipes_[i] = {channel.pipe_ops[i]->Pipe(), channel.pipe_ops[i]->Drain()};
-        }
-
-        std::vector<std::size_t> drains;
-        for (std::size_t i = 0; i < pipes_.size(); ++i) {
-          if (pipes_[i].second) {
-            drains.push_back(i);
-          }
-        }
-
-        for (std::size_t i = 0; i < dop; ++i) {
-          thread_locals_[i].drains = drains;
+          pipes_[i] = {shared_pipes.Track(index, i, channel.pipe_ops[i]->Pipe()),
+                       channel.pipe_ops[i]->Drain()};
         }
       }
 
@@ -242,14 +356,25 @@ class PipeExec {
           }
         }
 
-        if (tl.draining >= tl.drains.size()) {
+        if (tl.draining >= pipes_.size()) {
           return OpResult<Traits>(OpOutput<Traits>::Finished());
         }
 
-        for (; tl.draining < tl.drains.size(); ++tl.draining) {
-          const auto drain_id = tl.drains[tl.draining];
+        // Drain the pipes in order. A shared pipe is drained by the last of its inputs
+        // to get here (see SharedPipes); the channel stops at it otherwise.
+        for (; tl.draining < pipes_.size(); ++tl.draining) {
+          const auto drain_id = tl.draining;
+          if (tl.arrived <= drain_id) {
+            tl.arrived = drain_id + 1;
+            if (!shared_pipes_.Arrive(index_, drain_id, thread_id)) {
+              tl.draining = pipes_.size();
+              return OpResult<Traits>(OpOutput<Traits>::Finished());
+            }
+          }
           auto& drain_fn = pipes_[drain_id].second;
-          assert(static_cast<bool>(drain_fn));
+          if (!drain_fn) {
+            continue;
+          }
 
           auto drain_r = drain_fn(task_ctx, thread_id);
           if (!drain_r.ok()) {
@@ -375,6 +500,7 @@ class PipeExec {
         return detail::ProtocolViolation<Traits>(message);
       }
 
+      std::size_t index_;
       PipelineSource<Traits> source_;
       std::vector<std::pair<PipelinePipe<Traits>, PipelineDrain<Traits>>> pipes_;
       PipelineSink<Traits> sink_;
@@ -383,22 +509,26 @@ class PipeExec {
         bool sinking = false;
         std::vector<std::size_t> pipe_stack;
         bool source_done = false;
-        std::vector<std::size_t> drains;
-        std::size_t draining = 0;
+        std::size_t draining = 0;  // the pipe being drained
+        std::size_t arrived = 0;   // pipes [0, arrived) were arrived at
         bool yield = false;
       };
       std::vector<ThreadLocal> thread_locals_;
 
+      detail::SharedPipes<Traits>& shared_pipes_;
       std::atomic_bool& cancelled_;
     };
 
     Exec(const std::vector<typename Pipeline<Traits>::Channel>& channels,
          std::vector<std::shared_ptr<SourceOp<Traits>>> implicit_sources,
          SinkOp<Traits>* sink_op, std::size_t dop)
-        : implicit_sources_(std::move(implicit_sources)), cancelled_(false) {
+        : implicit_sources_(std::move(implicit_sources)),
+          shared_pipes_(channels, dop),
+          cancelled_(false) {
       channels_.reserve(channels.size());
-      for (const auto& channel : channels) {
-        channels_.emplace_back(channel, sink_op, dop, cancelled_);
+      for (std::size_t index = 0; index < channels.size(); ++index) {
+        channels_.emplace_back(index, channels[index], sink_op, dop, shared_pipes_,
+                               cancelled_);
       }
       thread_locals_.reserve(dop);
       for (std::size_t i = 0; i < dop; ++i) {
@@ -442,10 +572,16 @@ class PipeExec {
           if (resumer->IsResumed()) {
             resumer.reset();
           } else {
-            blocked_resumers.push_back(resumer);
+            detail::AddResumer(blocked_resumers, resumer);
             all_finished = false;
             continue;
           }
+        }
+
+        // Another channel has output pending in a pipe this one shares: it goes first.
+        if (!shared_pipes_.MayRun(channel_id, thread_id)) {
+          all_finished = false;
+          continue;
         }
 
         last_op_result = channels_[channel_id](task_ctx, thread_id);
@@ -455,6 +591,12 @@ class PipeExec {
         }
 
         auto& out = last_op_result.ValueOrDie();
+        if (out.IsBlocked() && out.GetResumer() == nullptr) {
+          auto violation = detail::ProtocolViolation<Traits>(
+              "an operator returned BLOCKED without a resumer");
+          cancelled_.store(true);
+          return Result<Traits, TaskStatus>(violation.status());
+        }
         if (out.IsFinished()) {
           assert(!out.GetBatch().has_value());
           tl.finished[channel_id] = true;
@@ -464,7 +606,7 @@ class PipeExec {
 
         if (out.IsBlocked()) {
           tl.resumers[channel_id] = out.GetResumer();
-          blocked_resumers.push_back(tl.resumers[channel_id]);
+          detail::AddResumer(blocked_resumers, tl.resumers[channel_id]);
         } else {
           all_unfinished_blocked = false;
         }
@@ -516,6 +658,7 @@ class PipeExec {
     // Keeps the implicit sources the channels start from alive as long as any task
     // group of this runtime.
     std::vector<std::shared_ptr<SourceOp<Traits>>> implicit_sources_;
+    detail::SharedPipes<Traits> shared_pipes_;
     std::vector<Channel> channels_;
     std::vector<ThreadLocal> thread_locals_;
 
@@ -644,19 +787,20 @@ class PipeExecCoro {
    public:
     class Channel {
      public:
-      Channel(const typename Pipeline<Traits>::Channel& channel, SinkOp<Traits>* sink_op,
-              std::size_t dop, std::atomic_bool& cancelled)
-          : source_(channel.source_op->Source()),
+      Channel(std::size_t index, const typename Pipeline<Traits>::Channel& channel,
+              SinkOp<Traits>* sink_op, std::size_t dop,
+              detail::SharedPipes<Traits>& shared_pipes, std::atomic_bool& cancelled)
+          : index_(index),
+            source_(channel.source_op->Source()),
             pipes_(channel.pipe_ops.size()),
             sink_(sink_op->Sink()),
             steppers_(dop),
             task_ctxs_(dop, nullptr),
+            shared_pipes_(shared_pipes),
             cancelled_(cancelled) {
         for (std::size_t i = 0; i < channel.pipe_ops.size(); ++i) {
-          pipes_[i] = {channel.pipe_ops[i]->Pipe(), channel.pipe_ops[i]->Drain()};
-          if (pipes_[i].second) {
-            drains_.push_back(i);
-          }
+          pipes_[i] = {shared_pipes.Track(index, i, channel.pipe_ops[i]->Pipe()),
+                       channel.pipe_ops[i]->Drain()};
         }
       }
 
@@ -685,7 +829,8 @@ class PipeExecCoro {
 
       Stepper Run(ThreadId thread_id) {
         bool source_done = false;
-        std::size_t draining = 0;
+        std::size_t draining = 0;  // the pipe being drained
+        std::size_t arrived = 0;   // pipes [0, arrived) were arrived at
         std::vector<std::size_t> pipe_stack;
 
         struct PushRequest {
@@ -733,11 +878,23 @@ class PipeExecCoro {
               push = PushRequest{0, std::move(src_out.GetBatch())};
             }
           } else {
-            // Draining.
-            while (draining < drains_.size()) {
-              const auto drain_id = drains_[draining];
+            // Drain the pipes in order. A shared pipe is drained by the last of its
+            // inputs to get here (see SharedPipes); the channel stops at it otherwise.
+            bool stopped = false;
+            while (draining < pipes_.size()) {
+              const auto drain_id = draining;
+              if (arrived <= drain_id) {
+                arrived = drain_id + 1;
+                if (!shared_pipes_.Arrive(index_, drain_id, thread_id)) {
+                  stopped = true;
+                  break;
+                }
+              }
               auto& drain_fn = pipes_[drain_id].second;
-              assert(static_cast<bool>(drain_fn));
+              if (!drain_fn) {
+                ++draining;
+                continue;
+              }
 
               auto drain_r = drain_fn(Ctx(thread_id), thread_id);
               if (!drain_r.ok()) {
@@ -789,7 +946,7 @@ class PipeExecCoro {
               ++draining;
             }
 
-            if (!push.has_value() && draining >= drains_.size()) {
+            if (stopped || (!push.has_value() && draining >= pipes_.size())) {
               co_yield OpResult<Traits>(OpOutput<Traits>::Finished());
               co_return;
             }
@@ -898,14 +1055,15 @@ class PipeExecCoro {
         return detail::ProtocolViolation<Traits>(message);
       }
 
+      std::size_t index_;
       PipelineSource<Traits> source_;
       std::vector<std::pair<PipelinePipe<Traits>, PipelineDrain<Traits>>> pipes_;
       PipelineSink<Traits> sink_;
 
-      std::vector<std::size_t> drains_;
       std::vector<Stepper> steppers_;
       std::vector<const TaskContext<Traits>*> task_ctxs_;
 
+      detail::SharedPipes<Traits>& shared_pipes_;
       std::atomic_bool& cancelled_;
     };
 
@@ -913,12 +1071,14 @@ class PipeExecCoro {
          std::vector<std::shared_ptr<SourceOp<Traits>>> implicit_sources,
          SinkOp<Traits>* sink_op, std::size_t dop)
         : implicit_sources_(std::move(implicit_sources)),
+          shared_pipes_(channels, dop),
           steppers_(dop),
           task_ctxs_(dop, nullptr),
           cancelled_(false) {
       channels_.reserve(channels.size());
-      for (const auto& channel : channels) {
-        channels_.emplace_back(channel, sink_op, dop, cancelled_);
+      for (std::size_t index = 0; index < channels.size(); ++index) {
+        channels_.emplace_back(index, channels[index], sink_op, dop, shared_pipes_,
+                               cancelled_);
       }
     }
 
@@ -978,10 +1138,16 @@ class PipeExecCoro {
             if (resumer->IsResumed()) {
               resumer.reset();
             } else {
-              blocked_resumers.push_back(resumer);
+              detail::AddResumer(blocked_resumers, resumer);
               all_finished = false;
               continue;
             }
+          }
+
+          // Another channel has output pending in a pipe this one shares: it goes first.
+          if (!shared_pipes_.MayRun(channel_id, thread_id)) {
+            all_finished = false;
+            continue;
           }
 
           auto op_r = channels_[channel_id](Ctx(thread_id), thread_id);
@@ -992,6 +1158,13 @@ class PipeExecCoro {
           }
 
           auto& out = op_r.ValueOrDie();
+          if (out.IsBlocked() && out.GetResumer() == nullptr) {
+            auto violation = detail::ProtocolViolation<Traits>(
+                "an operator returned BLOCKED without a resumer");
+            cancelled_.store(true);
+            turn_status = Result<Traits, TaskStatus>(violation.status());
+            break;
+          }
 
           if (out.IsFinished()) {
             assert(!out.GetBatch().has_value());
@@ -1002,7 +1175,7 @@ class PipeExecCoro {
 
           if (out.IsBlocked()) {
             resumers[channel_id] = out.GetResumer();
-            blocked_resumers.push_back(resumers[channel_id]);
+            detail::AddResumer(blocked_resumers, resumers[channel_id]);
           } else {
             all_unfinished_blocked = false;
           }
@@ -1051,6 +1224,7 @@ class PipeExecCoro {
     }
 
     std::vector<std::shared_ptr<SourceOp<Traits>>> implicit_sources_;
+    detail::SharedPipes<Traits> shared_pipes_;
     std::vector<Channel> channels_;
     std::vector<Stepper> steppers_;
     std::vector<const TaskContext<Traits>*> task_ctxs_;
@@ -1206,6 +1380,9 @@ class PipelineCompiler {
     if (dop_ == 0) {
       Fail("dop must be at least 1");
     }
+    if (pipeline_.Sink() == nullptr) {
+      Fail("the pipeline has no sink");
+    }
     CollectChannels();
     AssignStages();
     auto pipelinexes = BuildPipelinexes();
@@ -1233,11 +1410,45 @@ class PipelineCompiler {
   }
 
   /// Collects the pipeline's channels, then one channel per implicit source.
+  ///
+  /// Channels may share pipes (fan-in) but not sources. Channels that share a pipe
+  /// must share every pipe after it: the pipe's output, its drain and its implicit
+  /// source all continue down one chain (see `SharedPipes`).
   void CollectChannels() {
     std::unordered_set<SourceOp<Traits>*> sources;
-    for (const auto& channel : pipeline_.Channels()) {
+    // Every pipe seen so far: the first channel it appears in, and what follows it.
+    std::unordered_map<PipeOp<Traits>*,
+                       std::pair<std::size_t, std::vector<PipeOp<Traits>*>>>
+        tails;
+    for (std::size_t index = 0; index < pipeline_.Channels().size(); ++index) {
+      const auto& channel = pipeline_.Channels()[index];
+      const auto where = "channel " + std::to_string(index);
+      if (channel.source_op == nullptr) {
+        Fail(where + " has no source");
+      }
       if (!sources.insert(channel.source_op).second) {
-        Fail("a source feeds more than one channel; every channel needs its own source");
+        Fail("source '" + channel.source_op->Name() +
+             "' feeds more than one channel; every channel needs its own source");
+      }
+      const auto& pipes = channel.pipe_ops;
+      for (std::size_t position = 0; position < pipes.size(); ++position) {
+        auto* pipe = pipes[position];
+        if (pipe == nullptr) {
+          Fail(where + " has a null pipe");
+        }
+        std::vector<PipeOp<Traits>*> tail(pipes.begin() + position + 1, pipes.end());
+        auto [it, inserted] = tails.emplace(pipe, std::make_pair(index, tail));
+        if (inserted) {
+          continue;
+        }
+        if (it->second.first == index) {
+          Fail("pipe '" + pipe->Name() + "' appears twice in " + where);
+        }
+        if (it->second.second != tail) {
+          Fail("pipe '" + pipe->Name() + "' is followed by different pipes in channel " +
+               std::to_string(it->second.first) + " and " + where +
+               "; channels that share a pipe must share every pipe after it");
+        }
       }
       channels_.push_back(CompiledChannel{channel, nullptr, {}});
     }
@@ -1285,8 +1496,10 @@ class PipelineCompiler {
       if (!changed) {
         return;
       }
+      // Unreachable while every pipe appears once (derived channels are suffixes of
+      // the pipeline's own), but a cycle must never spin forever.
       if (rounds >= channels_.size()) {
-        Fail("a pipe appears twice on one path and would feed its own implicit source");
+        Fail("the implicit sources form a cycle");
       }
     }
   }
@@ -1326,13 +1539,19 @@ class PipelineCompiler {
 /// The compiled plan:
 /// - collects source and sink frontend/backend task groups (as opaque units for the host)
 /// - splits the pipeline into an ordered list of pipelinexes on
-/// `PipeOp::ImplicitSource()`
+///   `PipeOp::ImplicitSource()`; a pipelinexe reading an implicit source comes after
+///   every pipelinexe with a channel that runs the pipe producing it
 /// - owns implicit sources returned from `PipeOp::ImplicitSource()` to keep them alive
 ///
 /// This function does not call `SinkOp::ImplicitSource()`.
 ///
-/// @throws std::invalid_argument if `dop` is 0, if one source operator feeds more than
-/// one channel, or if a pipe appears twice on one path.
+/// Channels may share pipes (fan-in): the runtimes keep each lane's calls into a shared
+/// pipe well-formed and drain it once, after all of its inputs (see
+/// `detail::SharedPipes`).
+///
+/// @throws std::invalid_argument if `dop` is 0; if the sink, a source or a pipe is
+/// null; if one source operator feeds more than one channel; if a pipe appears twice in
+/// one channel; or if channels sharing a pipe continue with different pipes after it.
 template <PipelineBreaker Traits>
 PipelineExec<Traits> Compile(const Pipeline<Traits>& pipeline, std::size_t dop) {
   return detail::PipelineCompiler<Traits>(pipeline, dop).Compile();

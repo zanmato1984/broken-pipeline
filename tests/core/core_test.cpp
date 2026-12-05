@@ -439,7 +439,7 @@ Trace RunTwoChannelPipeline(Runtime runtime) {
   RangeSource source1(kDop, /*n=*/9, /*block_first=*/true);
   RangeSource source2(kDop, /*n=*/6);
   ExpandPipe expand(kDop);
-  YieldPipe yield(kDop);
+  YieldPipe yield(kDop);  // shared by both channels
   RecordingSink sink(kDop);
   bp::Pipeline<Traits> pipeline(
       "P", {{&source1, {&expand, &yield}}, {&source2, {&yield}}}, &sink);
@@ -773,13 +773,13 @@ TEST(CoreCompileTest, StagesComeAfterEveryFeederOfASharedPipe) {
   ListSource src_a("SrcA"), src_b("SrcB");
   SplittingPipe px("PX", "SX"), py("PY", "SY"), q("Q", "SQ"), r("R", "SR");
   SumSink sink;
-  bp::Pipeline<Traits> pipeline("P", {{&src_a, {&px, &py}}, {&src_b, {&q, &r, &px}}},
+  bp::Pipeline<Traits> pipeline("P", {{&src_a, {&px, &py}}, {&src_b, {&q, &r, &px, &py}}},
                                 &sink);
 
   auto exec = bp::Compile(pipeline, /*dop=*/1);
 
   // PX is fed in stages 0 (both channels), 1 (SQ -> R -> PX) and 2 (SR -> PX), so SX
-  // runs in stage 3; PY is fed in stages 0 and 3, so SY runs in stage 4.
+  // runs in stage 3; PY is fed in stages 0 to 3, so SY runs in stage 4.
   using Names = std::vector<std::vector<std::string>>;
   EXPECT_EQ(StageSources(exec),
             (Names{{"SrcA", "SrcB"}, {"SQ"}, {"SR"}, {"SX"}, {"SY"}}));
@@ -790,8 +790,8 @@ TEST(CoreCompileTest, StagesComeAfterEveryFeederOfASharedPipe) {
     }
     return names;
   };
-  EXPECT_EQ(pipes_of(1), (std::vector<std::string>{"R", "PX"}));
-  EXPECT_EQ(pipes_of(2), (std::vector<std::string>{"PX"}));
+  EXPECT_EQ(pipes_of(1), (std::vector<std::string>{"R", "PX", "PY"}));
+  EXPECT_EQ(pipes_of(2), (std::vector<std::string>{"PX", "PY"}));
   EXPECT_EQ(pipes_of(3), (std::vector<std::string>{"PY"}));
   EXPECT_TRUE(pipes_of(4).empty());
   for (std::size_t stage_id = 0; stage_id < exec.Pipelinexes().size(); ++stage_id) {
@@ -810,16 +810,199 @@ void ExpectCompileError(const bp::Pipeline<Traits>& pipeline, std::size_t dop,
 }
 
 TEST(CoreCompileTest, RejectsInvalidPipelines) {
-  ListSource source("Source");
-  SplittingPipe looped("Looped", "Implicit");
+  ListSource source("Source"), other("Other");
+  SplittingPipe looped("Looped", "Implicit"), shared("Shared");
   SumSink sink;
 
   ExpectCompileError(bp::Pipeline<Traits>("P", {{&source, {}}}, &sink), 0,
                      "pipeline 'P': dop must be at least 1");
+  ExpectCompileError(bp::Pipeline<Traits>("P", {{&source, {}}}, nullptr), 1,
+                     "pipeline 'P': the pipeline has no sink");
+  ExpectCompileError(bp::Pipeline<Traits>("P", {{&source, {}}, {nullptr, {}}}, &sink), 1,
+                     "pipeline 'P': channel 1 has no source");
+  ExpectCompileError(bp::Pipeline<Traits>("P", {{&source, {&shared, nullptr}}}, &sink), 1,
+                     "pipeline 'P': channel 0 has a null pipe");
   ExpectCompileError(bp::Pipeline<Traits>("P", {{&source, {}}, {&source, {}}}, &sink), 1,
-                     "a source feeds more than one channel");
+                     "source 'Source' feeds more than one channel");
+  // The shared pipe's output, drain and implicit source could only follow one chain.
+  ExpectCompileError(
+      bp::Pipeline<Traits>("P", {{&source, {&shared, &looped}}, {&other, {&shared}}},
+                           &sink),
+      1,
+      "pipe 'Shared' is followed by different pipes in channel 0 and channel 1; channels "
+      "that share a pipe must share every pipe after it");
   ExpectCompileError(bp::Pipeline<Traits>("P", {{&source, {&looped, &looped}}}, &sink), 1,
-                     "would feed its own implicit source");
+                     "pipe 'Looped' appears twice in channel 0");
+}
+
+/// Blocks without a resumer: a protocol violation.
+class NullResumerSource final : public bp::SourceOp<Traits> {
+ public:
+  bp::PipelineSource<Traits> Source() override {
+    return [](const TaskContext&, bp::ThreadId) -> OpResult {
+      return OpOutput::Blocked(nullptr);
+    };
+  }
+  std::vector<TaskGroup> Frontend() override { return {}; }
+  std::optional<TaskGroup> Backend() override { return std::nullopt; }
+};
+
+TEST_P(CoreTest, BlockedWithoutAResumerIsAProtocolViolation) {
+  NullResumerSource source;
+  SumSink sink;
+  bp::Pipeline<Traits> pipeline("P", {{&source, {}}}, &sink);
+  auto exec = bp::Compile(pipeline, /*dop=*/1);
+  auto group = MakeGroup(exec, GetParam());
+  const auto ctx = MakeContext();
+
+  auto status_r = group.Task()(ctx, 0);
+  ASSERT_FALSE(status_r.ok());
+  EXPECT_EQ(status_r.status().message(),
+            "protocol: an operator returned BLOCKED without a resumer");
+  auto next_r = group.Task()(ctx, 0);
+  ASSERT_TRUE(next_r.ok());
+  EXPECT_TRUE(next_r.ValueOrDie().IsCancelled());
+}
+
+// --- Pipes shared by several channels --------------------------------------------
+
+/// Emits `values` on every lane; blocks first on a resumer the test resumes later.
+class BlockingListSource final : public bp::SourceOp<Traits> {
+ public:
+  BlockingListSource(std::size_t dop, std::vector<long> values, bool block_first)
+      : values_(std::move(values)), lanes_(dop) {
+    for (auto& lane : lanes_) {
+      lane.block = block_first;
+    }
+  }
+
+  bp::PipelineSource<Traits> Source() override {
+    return [this](const TaskContext&, bp::ThreadId lane_id) -> OpResult {
+      auto& lane = lanes_[lane_id];
+      if (lane.block) {
+        lane.block = false;
+        lane.resumer = std::make_shared<FlagResumer>();
+        return OpOutput::Blocked(lane.resumer);
+      }
+      if (lane.next < values_.size()) {
+        return OpOutput::SourcePipeHasMore(values_[lane.next++]);
+      }
+      return OpOutput::Finished();
+    };
+  }
+  std::vector<TaskGroup> Frontend() override { return {}; }
+  std::optional<TaskGroup> Backend() override { return std::nullopt; }
+
+  /// The IO this source waits on completes.
+  void ResumeAll() {
+    for (auto& lane : lanes_) {
+      if (lane.resumer) {
+        lane.resumer->Resume();
+      }
+    }
+  }
+
+ private:
+  struct Lane {
+    bool block = false;
+    std::size_t next = 0;
+    std::shared_ptr<bp::Resumer> resumer;
+  };
+  std::vector<long> values_;
+  std::vector<Lane> lanes_;
+};
+
+/// Emits x, then (re-entered) x + 1000; its drain emits minus the number of inputs.
+/// Records every call that breaks its per-lane contract.
+class CountingExpandPipe final : public bp::PipeOp<Traits> {
+ public:
+  explicit CountingExpandPipe(std::size_t dop) : lanes_(dop) {}
+
+  bp::PipelinePipe<Traits> Pipe() override {
+    return [this](const TaskContext&, bp::ThreadId lane_id,
+                  std::optional<long> input) -> OpResult {
+      auto& lane = lanes_[lane_id];
+      if (input.has_value()) {
+        if (lane.pending.has_value()) {
+          lane.violations.push_back("input " + std::to_string(*input) +
+                                    " while output is pending");
+        }
+        if (lane.drains > 0) {
+          lane.violations.push_back("input " + std::to_string(*input) + " after drain");
+        }
+        ++lane.inputs;
+        lane.pending = *input + 1000;
+        return OpOutput::SourcePipeHasMore(*input);
+      }
+      if (lane.pending.has_value()) {
+        return OpOutput::PipeEven(*std::exchange(lane.pending, std::nullopt));
+      }
+      return OpOutput::PipeSinkNeedsMore();
+    };
+  }
+  bp::PipelineDrain<Traits> Drain() override {
+    return [this](const TaskContext&, bp::ThreadId lane_id) -> OpResult {
+      auto& lane = lanes_[lane_id];
+      if (++lane.drains > 1) {
+        lane.violations.push_back("drained twice");
+      }
+      return OpOutput::Finished(-lane.inputs);
+    };
+  }
+  std::unique_ptr<bp::SourceOp<Traits>> ImplicitSource() override { return nullptr; }
+
+  struct Lane {
+    std::optional<long> pending;
+    long inputs = 0;
+    int drains = 0;
+    std::vector<std::string> violations;
+  };
+  std::vector<Lane> lanes_;
+};
+
+// Two channels feed one pipe. Channel 0's source is ready only after channel 1 has
+// left output pending in the pipe; the runtime must finish that output before channel
+// 0 feeds the pipe again, and drain the pipe once per lane, after both channels.
+TEST_P(CoreTest, ChannelsSharingAPipeKeepItsContract) {
+  constexpr std::size_t kDop = 2;
+  BlockingListSource late(kDop, {100}, /*block_first=*/true);
+  BlockingListSource early(kDop, {1, 2}, /*block_first=*/false);
+  CountingExpandPipe pipe(kDop);
+  RecordingSink sink(kDop);
+  bp::Pipeline<Traits> pipeline("P", {{&late, {&pipe}}, {&early, {&pipe}}}, &sink);
+  auto exec = bp::Compile(pipeline, kDop);
+  auto group = MakeGroup(exec, GetParam());
+  const auto ctx = MakeContext();
+
+  std::vector<bool> done(kDop, false);
+  for (int round = 0; round < 1000 && std::count(done.begin(), done.end(), false) > 0;
+       ++round) {
+    for (bp::TaskId lane = 0; lane < kDop; ++lane) {
+      if (done[lane]) {
+        continue;
+      }
+      auto status_r = group.Task()(ctx, lane);
+      ASSERT_TRUE(status_r.ok()) << status_r.status().message();
+      const auto& status = status_r.ValueOrDie();
+      done[lane] = status.IsFinished();
+      if (status.IsBlocked()) {  // the sink's backpressure clears
+        for (auto& resumer :
+             dynamic_cast<ListAwaiter*>(status.GetAwaiter().get())->resumers) {
+          resumer->Resume();
+        }
+      }
+      late.ResumeAll();  // channel 0's IO completes while channel 1 is mid-batch
+    }
+  }
+
+  ASSERT_EQ(std::count(done.begin(), done.end(), true), kDop);
+  for (std::size_t lane = 0; lane < kDop; ++lane) {
+    EXPECT_EQ(pipe.lanes_[lane].violations, std::vector<std::string>{}) << lane;
+    EXPECT_EQ(pipe.lanes_[lane].drains, 1) << lane;
+    auto batches = sink.batches[lane];
+    std::sort(batches.begin(), batches.end());
+    EXPECT_EQ(batches, (std::vector<long>{-3, 1, 2, 100, 1001, 1002, 1100})) << lane;
+  }
 }
 
 // The task group of a later stage owns the implicit source it starts from, so it may

@@ -31,11 +31,9 @@
 /// - Operators integrate with a host scheduler via `OpOutput`:
 ///   - `OpOutput::Blocked(resumer)` for event-driven waiting (async IO / backpressure)
 ///   - `OpOutput::PipeYield()` / `OpOutput::PipeYieldBack()` as a two-phase scheduling
-///   point
-///     around long synchronous work (often IO-heavy, such as spilling)
+///     point around long synchronous work (often IO-heavy, such as spilling)
 /// - Tasks return `TaskStatus` and use scheduler-provided `Resumer`/`Awaiter` primitives
-/// to
-///   represent blocked waiting. These primitives can be implemented with synchronous
+///   to represent blocked waiting. These primitives can be implemented with synchronous
 ///   primitives (for example, condition variables), asynchronous primitives (for example,
 ///   future/promise style), or coroutines.
 ///
@@ -50,8 +48,7 @@
 /// - Operator protocol: `SourceOp` / `PipeOp` / `SinkOp` and `OpOutput`
 /// - Pipeline graph: `Pipeline`
 /// - Reference compilation/runtime: `Compile(pipeline, dop)`, `PipelineExec`,
-/// `Pipelinexe`,
-///   `PipeExec`
+///   `Pipelinexe`, `PipeExec`, `PipeExecCoro`
 ///
 /// Broken Pipeline does not provide:
 /// - A scheduler/executor implementation or thread pool
@@ -62,8 +59,8 @@
 /// - Core public symbols live in namespace `bp`; optional adapters live under
 ///   `bp::traits::*`.
 /// - `Compile` splits pipelines only on `PipeOp::ImplicitSource()`.
-/// `SinkOp::ImplicitSource()`
-///   is provided for host orchestration and is not used by `Compile`.
+///   `SinkOp::ImplicitSource()` is provided for host orchestration and is not used by
+///   `Compile`.
 
 #include <broken_pipeline/concepts.h>
 #include <broken_pipeline/result.h>
