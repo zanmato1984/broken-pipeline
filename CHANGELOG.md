@@ -3,7 +3,7 @@
 All notable changes to this project are recorded here. It starts after v0.1.1; the
 earlier tags predate it.
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-05)
 
 ### Fixed
 
