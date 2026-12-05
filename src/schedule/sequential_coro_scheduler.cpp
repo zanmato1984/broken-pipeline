@@ -361,7 +361,7 @@ void detail::SequentialCoroEngine::FinalizeGroup(detail::SequentialCoroHandle* o
 
   Result<TaskStatus> final = FinishTaskGroup(
       owner->state_.results, owner->cont_, owner->task_ctx_, owner->state_.task_statuses,
-      owner->state_.statuses.get(), owner->cancellation_.FirstFailure());
+      owner->state_.statuses.get(), owner->cancellation_);
 
   {
     std::unique_lock<std::mutex> lock(mutex_);

@@ -231,7 +231,7 @@ Result<TaskStatus> RunGroup(GroupRun& run, const std::optional<Continuation>& co
   }  // joins the workers
 
   return detail::FinishTaskGroup(run.results, cont, run.task_ctx, run.task_statuses,
-                                 statuses, run.cancellation->FirstFailure());
+                                 statuses, *run.cancellation);
 }
 
 }  // namespace

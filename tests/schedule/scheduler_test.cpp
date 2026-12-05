@@ -2213,4 +2213,59 @@ TYPED_TEST(ScheduleTest, AResumeCallbackThatThrowsDoesNotLoseTheWakeUp) {
   EXPECT_EQ(steps, 2);
 }
 
+// A cancel stops what comes next, not the steps already running. A group whose task
+// instances all finish in the steps they were in when it was cancelled finishes, unless
+// it has a continuation: that does not run once the group is cancelled, and the group
+// ends `Cancelled`, as with the Rust schedulers. The continuation used to run, and its
+// result was the group's.
+TYPED_TEST(ScheduleTest, ACancelledGroupDoesNotRunItsContinuation) {
+  // Steps of a SequentialCoroScheduler group never overlap: one task instance.
+  constexpr std::size_t kNumTasks =
+      std::is_same_v<TypeParam, SequentialCoroSchedulerHolder> ? 1 : 2;
+  for (const bool with_continuation : {false, true}) {
+    SCOPED_TRACE(with_continuation ? "with a continuation" : "without a continuation");
+    TypeParam holder;
+    auto& scheduler = holder.scheduler;
+    std::atomic<std::size_t> inside = 0;
+    std::atomic<bool> go = false, continued = false;
+    Task task("Finishing", [&](const TaskContext&, TaskId) -> Result<TaskStatus> {
+      ++inside;
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (!go && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+      }
+      return TaskStatus::Finished();
+    });
+    std::optional<Continuation> cont;
+    if (with_continuation) {
+      cont.emplace("Cont", [&](const TaskContext&) -> Result<TaskStatus> {
+        continued = true;
+        return TaskStatus::Finished();
+      });
+    }
+    auto handle = scheduler.ScheduleTaskGroup(
+        TaskGroup("Group", std::move(task), kNumTasks, std::move(cont)),
+        scheduler.MakeTaskContext());
+    // Waits on another thread: a SequentialCoroScheduler group runs only while a thread
+    // waits for it.
+    auto waiting =
+        std::async(std::launch::async, [&] { return scheduler.WaitTaskGroup(handle); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (inside < kNumTasks && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    ASSERT_EQ(inside, kNumTasks) << "the steps did not start";
+    scheduler.CancelTaskGroup(handle);
+    go = true;
+    ASSERT_EQ(waiting.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    ASSERT_OK_AND_ASSIGN(auto status, waiting.get());
+    if (with_continuation) {
+      EXPECT_TRUE(status.IsCancelled()) << status.ToString();
+      EXPECT_FALSE(continued) << "the continuation ran";
+    } else {
+      EXPECT_TRUE(status.IsFinished()) << status.ToString();
+    }
+  }
+}
+
 }  // namespace bp::schedule::test

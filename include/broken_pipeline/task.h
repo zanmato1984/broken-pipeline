@@ -231,7 +231,9 @@ class Continuation {
   /// finish.
   ///
   /// A `TaskGroup` may have an optional `Continuation` that is guaranteed to run exactly
-  /// once after all parallel task instances have successfully finished.
+  /// once after all parallel task instances have successfully finished, unless the
+  /// scheduler cancelled the group: a cancelled group runs no further step, its
+  /// continuation included.
   ///
   /// This is the canonical place for barrier work: merging thread-local state, finalizing
   /// shared structures, etc.
@@ -258,7 +260,7 @@ class TaskGroup {
   ///
   /// - `num_tasks` defines the group parallelism (often equals pipeline DOP).
   /// - If provided, `cont` runs exactly once after all task instances finish
-  /// successfully.
+  /// successfully (unless the scheduler cancelled the group).
   ///
   /// Broken Pipeline does not provide a scheduler, so the exact ordering/thread of
   /// `cont` is scheduler-defined.

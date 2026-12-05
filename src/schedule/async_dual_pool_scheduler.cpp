@@ -238,7 +238,7 @@ AsyncDualPoolScheduler::TaskGroupHandle AsyncDualPoolScheduler::ScheduleTaskGrou
               }
             }
             return detail::FinishTaskGroup(results, cont, task_ctx, task_statuses,
-                                           statuses.get(), cancellation->FirstFailure());
+                                           statuses.get(), *cancellation);
           })
           .semi();
 

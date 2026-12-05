@@ -192,16 +192,20 @@ inline Result<TaskStatus> InvokeContinuation(const Continuation& cont,
 
 /// @brief Computes the result of a task group once every task instance is done.
 ///
-/// The result is the error of the first task to fail (`first_failure`: steps that were
-/// already running when the group was cancelled may fail too, often because of that
-/// first failure), else the first error in task-id order, else `Cancelled()` if any task
-/// instance was cancelled, else the continuation's result (`Finished()` without one).
-/// Per-task status logs are appended to `statuses` (if non-null) in task-id order.
+/// The result is the error of the first task to fail (`cancellation.FirstFailure()`:
+/// steps that were already running when the group was cancelled may fail too, often
+/// because of that first failure), else the first error in task-id order, else
+/// `Cancelled()` if any task instance was cancelled. Else, if the group has a
+/// continuation, `Cancelled()` if the group was cancelled (the continuation is then not
+/// run, like any step after the cancel), else the continuation's result. Else
+/// `Finished()`: every task instance finished, if need be in the step it was running
+/// when the group was cancelled. Per-task status logs are appended to `statuses` (if
+/// non-null) in task-id order.
 inline Result<TaskStatus> FinishTaskGroup(
     const std::vector<Result<TaskStatus>>& results,
     const std::optional<Continuation>& cont, const TaskContext& task_ctx,
     const std::vector<std::shared_ptr<std::vector<TaskStatus>>>& task_statuses,
-    std::vector<TaskStatus>* statuses, std::optional<TaskId> first_failure) {
+    std::vector<TaskStatus>* statuses, const GroupCancellation& cancellation) {
   if (statuses != nullptr) {
     for (const auto& per_task : task_statuses) {
       if (per_task != nullptr) {
@@ -210,6 +214,7 @@ inline Result<TaskStatus> FinishTaskGroup(
     }
   }
 
+  const auto first_failure = cancellation.FirstFailure();
   if (first_failure.has_value() && *first_failure < results.size() &&
       !results[*first_failure].ok()) {
     return results[*first_failure].status();
@@ -225,6 +230,9 @@ inline Result<TaskStatus> FinishTaskGroup(
     return TaskStatus::Cancelled();
   }
   if (cont.has_value()) {
+    if (cancellation.IsCancelled()) {
+      return TaskStatus::Cancelled();
+    }
     return InvokeContinuation(*cont, task_ctx);
   }
   return TaskStatus::Finished();

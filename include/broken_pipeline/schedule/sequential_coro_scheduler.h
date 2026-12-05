@@ -78,12 +78,15 @@ class SequentialCoroScheduler {
   /// result.
   Result<TaskStatus> WaitTaskGroup(TaskGroupHandle& handle) const;
 
-  /// @brief Cancels a scheduled TaskGroup: no task instance runs another step, and those
-  /// waiting on an awaiter are woken. Each task instance not yet done ends with
-  /// `TaskStatus::Cancelled()`, so the group does too unless one failed. Still wait
-  /// for the group (`WaitTaskGroup`) before releasing what its tasks use. Thread-safe
-  /// (the group stops once a thread drives the engine); cancelling a finished group has
-  /// no effect.
+  /// @brief Cancels a scheduled TaskGroup: steps already running finish, but no task
+  /// instance runs another step (those waiting on an awaiter are woken for it), and the
+  /// continuation does not run. Each task instance not yet done ends with
+  /// `TaskStatus::Cancelled()`. So the group ends with the error of the first task to
+  /// fail, if one does; else `Cancelled()` if a task instance did or the group has a
+  /// continuation; else `Finished()`, every task instance having finished in the step it
+  /// was running. Still wait for the group (`WaitTaskGroup`) before releasing what its
+  /// tasks use. Thread-safe (the group stops once a thread drives the engine);
+  /// cancelling a finished group has no effect.
   void CancelTaskGroup(const TaskGroupHandle& handle) const;
 
   /// @brief Calls `hook(sequence)` once, as soon as a task instance of the group fails

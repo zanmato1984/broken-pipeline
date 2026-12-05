@@ -120,7 +120,7 @@ NaiveParallelScheduler::TaskGroupHandle NaiveParallelScheduler::ScheduleTaskGrou
             results.push_back(task.get());
           }
           return detail::FinishTaskGroup(results, cont, task_ctx, task_statuses,
-                                         statuses.get(), cancellation->FirstFailure());
+                                         statuses.get(), *cancellation);
         });
   } catch (...) {
     // A thread could not start (or a copy threw) partway: the futures created so far
