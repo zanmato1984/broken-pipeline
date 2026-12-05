@@ -286,6 +286,8 @@ inputs of a union). The rules:
   drain's output goes once through the pipes after it.
 
 The runtimes enforce these rules; operators do not need to.
+The `CoreTest.SharedPipe*` tests in `tests/core/core_test.cpp` walk through each rule
+call by call.
 
 ### Stages
 

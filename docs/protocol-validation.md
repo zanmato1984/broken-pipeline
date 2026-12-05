@@ -28,7 +28,8 @@ The library binds the protocol to Apache Arrow (`bp::schedule::Traits`, re-expor
   `CallbackResumer` with `ConditionalAwaiter` or `FutureAwaiter`, `CoroResumer` with
   `CoroAwaiter`, and `SingleThreadResumer` with `SingleThreadAwaiter`. Resumers hold
   their awaiters weakly, so a resumer that never fires leaks nothing, and they drop the
-  callbacks of awaiters that are gone.
+  callbacks of awaiters that are gone. Resuming wakes the awaiters first, then makes
+  every callback even if one throws, and rethrows the first exception.
 - The four schedulers above.
 - `RunPipeline` (`run_pipeline.h`), which runs a whole compiled pipeline on any of them.
 
@@ -39,26 +40,36 @@ standard:
 
 - The result is the error of the first task to fail (steps already running when the
   group is cancelled may fail too, often because of it); else `Cancelled()` if any task
-  instance was cancelled; else the continuation's result (`Finished()` without one).
+  instance was cancelled, or if the group was cancelled and has a continuation (which
+  then does not run); else the continuation's result (`Finished()` without one).
 - An exception thrown by a task or continuation becomes an error
   (`task '<name>' threw: <what>`).
 - The first task instance to fail cancels the group: siblings waiting on an awaiter are
   woken, and no task instance runs again. A sibling blocked on a resumer that only the
   failed task would have resumed therefore does not hang the group.
 - Per-step task statuses are recorded only when the caller passes a `statuses` vector.
-- `CancelTaskGroup(handle)` cancels a scheduled group from any thread the same way; the
-  group then ends `Cancelled()` unless a task failed. Wait for it afterwards.
-- `OnFirstFailure(handle, hook)` calls `hook` as soon as a task instance of the group
-  fails, before the group ends.
+- `CancelTaskGroup(handle)` cancels a scheduled group from any thread the same way:
+  steps already running finish, no task instance runs another step, and the
+  continuation does not run. The group then ends with the error of a task that failed;
+  else `Cancelled()` if a task instance was cancelled or the group has a continuation;
+  else `Finished()`, every task instance having finished in the step it was running.
+  Wait for it afterwards.
+- `OnFirstFailure(handle, hook)` calls `hook(sequence)` as soon as a task instance of
+  the group fails, before the group ends. `sequence` orders the failure in time among
+  the task failures of every group in the process; a hook registered after the failure
+  gets the failure's number, not one of its own. A hook should not throw: an exception
+  it throws is dropped, and the group still reports the task's error.
 - A group is waited for once: waiting again returns an error. `SequentialCoroScheduler`
   lets any number of threads wait and returns the result to each.
-- Destroying a handle without waiting for it, or assigning over it, cancels its group.
-  With `NaiveParallelScheduler`, `ParallelCoroScheduler` and `SequentialCoroScheduler`
-  the destructor then waits until no thread runs the group's tasks; with
-  `AsyncDualPoolScheduler` it returns at once and the group ends on the executors.
+- Destroying a handle without waiting for it, or assigning over it (erasing it from a
+  vector, say), cancels its group. With `NaiveParallelScheduler`,
+  `ParallelCoroScheduler` and `SequentialCoroScheduler` the destructor then waits until
+  no thread runs the group's tasks; with `AsyncDualPoolScheduler` it returns at once and
+  the group ends on the executors.
 - A task of `AsyncDualPoolScheduler` must not wait for a group of the same scheduler: it
-  would hold a worker that the group may need. Such a wait returns an error instead of
-  deadlocking.
+  would hold a worker that the group may need. Such a wait (`WaitTaskGroup`,
+  `ScheduleAndWait`) returns `Status::Invalid` instead of deadlocking, and
+  `IsWorkerThread()` tells whether the calling thread is one of its workers.
 
 ## RunPipeline
 
@@ -71,12 +82,13 @@ order of [adoption-guide.md](adoption-guide.md#6-running-a-pipeline):
 - it runs the sink's frontends and waits for the sink's backend.
 
 It stops once a group fails or ends otherwise, and returns the first failure to happen,
-in time. Say a stage fails while one of its lanes is still in a long step, and meanwhile
-a backend fails because the stage stopped feeding it: the backend's group ends first,
-but the stage's error is returned. A backend that fails while another group runs (for
-example a stage blocked on the data that backend was to fetch) cancels that group, and
-the backend's error is returned, not the `Cancelled()` of the group the run cancelled
-because of it.
+in time: each failure takes a process-wide sequence number as it happens, even when a
+task fails before its group has finished starting. Say a stage fails while one of its
+lanes is still in a long step, and meanwhile a backend fails because the stage stopped
+feeding it: the backend's group ends first, but the stage's error is returned. A
+backend that fails while another group runs (for example a stage blocked on the data
+that backend was to fetch) cancels that group, and the backend's error is returned, not
+the `Cancelled()` of the group the run cancelled because of it.
 
 A `CancellationToken` passed as the last argument stops the run from another thread (a
 query abort): the run returns `Cancelled()`. Several runs may share a token, such as the
@@ -87,7 +99,8 @@ because the result is complete, use the convention in
 In every case the backends still running are cancelled and waited for before
 `RunPipeline` returns, and an exception thrown by an operator hook it calls becomes an
 error. Every backend must end on its own once its work is done: `RunPipeline` waits for
-each one.
+each one. Called on a worker thread of an `AsyncDualPoolScheduler` (by a task of the
+scheduler it would run on), it starts nothing and returns `Status::Invalid`.
 
 ```cpp
 #include <broken_pipeline/schedule/async_dual_pool_scheduler.h>

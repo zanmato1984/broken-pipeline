@@ -41,8 +41,11 @@ template <typename Scheduler>
 class PipelineRun;
 }  // namespace detail
 
-/// @brief Stops a `RunPipeline` from another thread (a query abort, a satisfied
-/// `LIMIT`).
+/// @brief Stops a `RunPipeline` from another thread, such as for a query abort.
+///
+/// It ends the run `TaskStatus::Cancelled()`. To stop early because the result is
+/// complete (a `LIMIT`), use the early-termination convention in docs/design.md
+/// instead, which ends the run `Finished()`.
 ///
 /// Copies share one token, and any number of runs may use it at once (for example the
 /// pipelines on both sides of a join, each run on its own thread): cancelling it stops

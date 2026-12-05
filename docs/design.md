@@ -120,17 +120,23 @@ what the protocol already has:
 
 Caveats:
 
-- **Scope the flag** to the channels that feed the limiting pipe, not to the whole
-  query. In a stage with several channels, only the channels that feed the pipe stop.
-  For a shared pipe, every source that feeds it checks the flag.
+- **Scope the flag** to the sources that feed the limiting pipe, not to the whole
+  query: every one of them, including an implicit source of an earlier stage's pipe
+  that feeds it, and no other. In a stage with several channels, only the channels
+  that feed the pipe stop; the others run to their end. For a shared pipe, every
+  source that feeds it checks the flag.
 - **Backends check too.** A host waits for source backends before it considers a
   pipeline finished, so a backend that keeps producing for a stopped source has to
   check the flag and end.
-- **A blocked source sees the flag only after it is resumed.** If it is blocked on
-  something that will never happen now, the host or the operator has to resume it.
-- **In-flight batches are dropped by the pipe.** Batches already on their way (for
-  example output pending after `SOURCE_PIPE_HAS_MORE` upstream) still arrive; the
-  limiting pipe drops them.
+- **A blocked source sees the flag only after it is resumed.** Whatever ends its wait
+  has to resume it: a backend that stops on the flag wakes the lanes waiting on it.
+- **Check the flag atomically with the wait.** A source that waits on a backend must
+  check the flag and register its resumer under the same lock that the backend stops
+  under. Otherwise a lane can block just after the backend stopped, and nothing ever
+  wakes it.
+- **In-flight batches are dropped by the pipe.** Batches already on their way (output
+  pending after `SOURCE_PIPE_HAS_MORE` upstream, a drain's tail) still arrive. The
+  limiting pipe keeps taking them and drops them; it never returns `FINISHED`.
 
 Stopping a whole run from outside, such as for a query abort, is a different thing:
 the host cancels the run, and it ends `Cancelled`.
