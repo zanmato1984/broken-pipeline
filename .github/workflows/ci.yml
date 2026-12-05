@@ -27,8 +27,17 @@ jobs:
           - name: clang, asan + ubsan
             cxx: clang++
             sanitize: -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+          - name: clang, tsan
+            cxx: clang++
+            sanitize: -fsanitize=thread
     steps:
       - uses: actions/checkout@v4
+
+      # The runner kernel's mmap randomization is too wide for the sanitizers' shadow
+      # memory layout.
+      - name: Narrow mmap randomization
+        if: matrix.sanitize != ''
+        run: sudo sysctl vm.mmap_rnd_bits=28
 
       - name: Install dependencies
         run: |
@@ -49,7 +58,7 @@ jobs:
 
       # Repeat to shake out ordering-dependent failures in the multi-threaded tests.
       - name: Test
-        run: ctest --test-dir build --output-on-failure --repeat until-fail:20
+        run: ctest --test-dir build --output-on-failure --timeout 300 --repeat until-fail:20
 
   # Everything, including the Arrow/Folly schedule runtime, in the conda dev environment.
   full:
@@ -74,4 +83,10 @@ jobs:
         run: cmake --build --preset tests
 
       - name: Test
-        run: ctest --preset tests
+        run: ctest --preset tests --timeout 300 --repeat until-fail:3
+
+      - name: Build and run the system-Arrow example
+        run: |
+          cmake -S examples/system-arrow -B build/example -G Ninja -DCMAKE_PREFIX_PATH="$CONDA_PREFIX"
+          cmake --build build/example
+          ./build/example/system-arrow

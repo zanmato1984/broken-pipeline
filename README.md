@@ -45,8 +45,11 @@ Optional schedule runtime (Apache Arrow + Folly, re-exporting Arrow traits):
 - `include/broken_pipeline/schedule/traits.h`
 - `include/broken_pipeline/schedule/naive_parallel_scheduler.h`
 - `include/broken_pipeline/schedule/async_dual_pool_scheduler.h`
-- `include/broken_pipeline/schedule/detail/conditional_awaiter.h`, `include/broken_pipeline/schedule/detail/future_awaiter.h`
-- `include/broken_pipeline/schedule/detail/callback_resumer.h`
+- `include/broken_pipeline/schedule/parallel_coro_scheduler.h`
+- `include/broken_pipeline/schedule/sequential_coro_scheduler.h`
+- `include/broken_pipeline/schedule/detail/*`: the resumer/awaiter pairs the schedulers
+  use (`CallbackResumer` with `ConditionalAwaiter` or `FutureAwaiter`, `CoroResumer` with
+  `CoroAwaiter`, `SingleThreadResumer` with `SingleThreadAwaiter`)
 
 CMake target:
 - `broken_pipeline` (INTERFACE)
@@ -86,6 +89,12 @@ Your Traits must provide:
 - `template<class T> using Result = ...;` with an Arrow-like surface:
   - `result.ok()`, `result.status()`, `result.ValueOrDie()`
   - constructible from `T` (success) and `Status` (error)
+
+Optionally, `static Status ProtocolError(std::string_view message);`. With it, an operator
+that breaks the `OpOutput` protocol (for example a sink returning `PIPE_EVEN`) fails the
+plan with that status, like any operator error. Without it, the runtime prints `message`
+and aborts: carrying on would silently drop or misroute batches. The Arrow adapter
+defines it (as `arrow::Status::Invalid`).
 
 Minimal example (no dependencies):
 
@@ -323,7 +332,9 @@ with dop task instances:
 - `Pipelinexe::PipeExecCoro().TaskGroup()`: the same protocol written with C++20
   coroutines (one coroutine frame per task instance).
 
-Both runtimes are covered by the same typed test suite and must behave identically.
+Both runtimes are covered by the same typed test suite and must behave identically: a
+test drives both through the same multi-channel pipeline (blocking, yielding, multi-output
+pipes, drains) and requires the exact same sequence of task statuses and batches.
 
 Semantics:
 - Each task instance uses TaskId as ThreadId (0..dop-1).
@@ -342,6 +353,10 @@ Semantics:
   context per call.
 - If any operator returns an error Result, the plan is cancelled. The call that observes
   the error returns that error; subsequent calls return `TaskStatus::Cancelled()`.
+- An operator output that breaks the protocol is reported through
+  `Traits::ProtocolError` (see Traits) and then cancels the plan the same way.
+- An exception thrown by an operator propagates out of the task call unchanged. The
+  schedulers below turn it into an error.
 
 Concurrency requirements:
 - A scheduler must not execute the same Task instance concurrently.
@@ -367,15 +382,29 @@ their own Traits binding or resumer/awaiter primitives.
 What it provides:
 - Arrow binding (`bp::schedule::Traits`, `bp::schedule::Batch`, `bp::schedule::Status`,
   `bp::schedule::Result<T>`).
-- Scheduler primitives: `detail::CallbackResumer`, `detail::ConditionalAwaiter`, and `detail::FutureAwaiter`.
+- Scheduler primitives: the resumer/awaiter pairs under `detail/` (see Public API and
+  layout). Resumers hold their awaiters weakly, so a resumer that never fires leaks
+  nothing.
 - Scheduler implementations:
   - `AsyncDualPoolScheduler`: Folly-based dual CPU/IO pools; routes work using
     `TaskHint::Type::IO` and honors `TaskStatus::Yield` as an IO handoff point.
   - `NaiveParallelScheduler`: a minimal `std::async` scheduler intended for tests and
     reference usage.
-  - `ParallelCoroScheduler`: runs each task as a coroutine, cooperatively, on a worker pool.
-  - `SequentialCoroScheduler`: runs every task as a coroutine on the calling thread, which
-    makes interleavings deterministic (useful for tests and debugging).
+  - `ParallelCoroScheduler`: runs each task as a coroutine, cooperatively, on a worker pool
+    of its own per task group.
+  - `SequentialCoroScheduler`: runs one task instance at a time, as coroutines, on no
+    thread of its own. All its task groups share one process-wide engine, driven by
+    whichever thread is waiting in `WaitTaskGroup()`; task instances interleave
+    round-robin. Useful for tests and debugging.
+
+All four schedulers give a task group the same error semantics:
+- The result is the first error in task-id order; else `TaskStatus::Cancelled()` if any
+  task instance was cancelled; else the continuation's result (`Finished()` without one).
+- An exception thrown by a task or continuation becomes an error
+  (`task '<name>' threw: <what>`).
+- The first task instance to fail cancels the group: siblings waiting on an awaiter are
+  woken, and no task instance runs again. A sibling blocked on a resumer that only the
+  failed task would have resumed therefore does not hang the group.
 
 Minimal usage:
 
