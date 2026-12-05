@@ -19,6 +19,9 @@ add_broken_pipeline_core_test(
 add_broken_pipeline_core_test(
   broken-pipeline-core-contract-fuzz-test
   "${CMAKE_CURRENT_SOURCE_DIR}/core/contract_fuzz_test.cpp")
+add_broken_pipeline_core_test(
+  broken-pipeline-core-early-termination-test
+  "${CMAKE_CURRENT_SOURCE_DIR}/core/early_termination_test.cpp")
 
 if(NOT BROKEN_PIPELINE_BUILD_SCHEDULE)
   return()
