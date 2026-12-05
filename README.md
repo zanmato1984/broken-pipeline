@@ -11,6 +11,8 @@ This repository contains:
 - Unit tests under `tests/`: `tests/core/` needs only GoogleTest; the rest also need
   Apache Arrow, Folly and glog
 
+See [CHANGELOG.md](CHANGELOG.md) for what changed.
+
 ## Goals
 
 - Provide minimal interfaces between operators, a pipeline runtime, and a scheduler.

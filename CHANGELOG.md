@@ -1,0 +1,58 @@
+# Changelog
+
+All notable changes to this project are recorded here. No version has been tagged
+yet.
+
+## Unreleased
+
+### Fixed
+
+- After an operator returned `PIPE_YIELD`, both runtimes could run another channel
+  on the lane picked for the yield-back step. The yielded channel is now re-entered
+  first.
+- `PipeExecCoro` kept the `TaskContext` of its first call and read it on every later
+  step (a dangling pointer for schedulers that build a context per call).
+- An operator output that breaks the protocol only tripped an `assert`, so release
+  builds silently dropped batches. It now fails the plan (see `Traits::ProtocolError`).
+- The coroutine runtime reported statuses differently from `PipeExec` and copied
+  batches. Both runtimes now step alike, and move-only batches work.
+- A failing task left siblings blocked on an awaiter hanging forever in every
+  scheduler. The first failure now cancels its group and wakes blocked siblings.
+- Exceptions thrown by tasks and continuations terminated the process or escaped
+  from `WaitTaskGroup`; they are now errors.
+- `ParallelCoroScheduler` could count a finished coroutine twice or hang;
+  resumers leaked their awaiters through a reference cycle;
+  `AsyncDualPoolScheduler` captured `this` in running groups, and a moved-from
+  scheduler pointed at executors it did not own.
+- `SequentialCoroScheduler` could lose wake-ups when several threads waited, and
+  dropping a handle while another thread drove the engine was a use-after-free.
+- `Compile` placed stages wrongly when channels share a pipe, so an implicit source
+  could run before its pipe had seen all of its input. Stages are now ordered by
+  dependency.
+- Channels sharing a pipe interleaved their calls into it on one lane: a new batch
+  while the pipe still had output pending (that output was lost), a drain per
+  channel, and input after a drain. Both runtimes now keep the pipe's per-lane
+  contract.
+- An operator exception now cancels the plan, so sibling task instances stop.
+
+### Changed
+
+- `Compile` throws `std::invalid_argument` for a pipeline it cannot run: `dop` 0, no
+  sink, a missing source or a null pipe, a source feeding two channels, a pipe
+  repeated within a channel, or channels that share a pipe but not every pipe after
+  it.
+- A task group reports the error of the first task to fail.
+- Schedulers record per-step task statuses only when asked to.
+- `BLOCKED` without a resumer is a protocol violation.
+- Task groups share ownership of their implicit sources and may outlive the
+  `PipelineExec`.
+
+### Added
+
+- Default `Frontend`, `Backend`, `Drain` and `ImplicitSource` implementations for
+  operators that need none.
+- Core tests that need only GoogleTest (both runtimes, step-by-step parity, shared
+  pipes, protocol violations), scheduler tests for cancellation, exceptions, races
+  and shared pipes, and an install-and-consume smoke test.
+- CI: GCC, Clang with ASan/UBSan and with TSan (`-Werror`), the full Arrow + Folly
+  suite, the system-Arrow example, the installed package, and a clang-format check.
