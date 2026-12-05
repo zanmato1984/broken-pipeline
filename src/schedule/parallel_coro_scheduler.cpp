@@ -85,7 +85,7 @@ class CoroReadyQueue {
 
 /// State shared by the coroutines of one task group.
 struct GroupRun {
-  GroupRun(Task task, TaskContext task_ctx, std::size_t num_tasks)
+  GroupRun(Task task, TaskContext task_ctx, std::size_t num_tasks, bool record_statuses)
       : task(std::move(task)),
         task_ctx(std::move(task_ctx)),
         queue(num_tasks),
@@ -93,7 +93,8 @@ struct GroupRun {
         results(num_tasks, TaskStatus::Continue()) {
     task_statuses.reserve(num_tasks);
     for (std::size_t i = 0; i < num_tasks; ++i) {
-      task_statuses.push_back(std::make_shared<std::vector<TaskStatus>>());
+      task_statuses.push_back(
+          record_statuses ? std::make_shared<std::vector<TaskStatus>>() : nullptr);
     }
   }
 
@@ -196,7 +197,9 @@ TaskCoro RunTask(GroupRun& run, TaskId task_id) {
       run.cancellation.Cancel();
       co_return;
     }
-    run.task_statuses[task_id]->push_back(*result);
+    if (auto& status_log = run.task_statuses[task_id]; status_log != nullptr) {
+      status_log->push_back(*result);
+    }
     if (result->IsFinished() || result->IsCancelled()) {
       co_return;
     }
@@ -254,13 +257,16 @@ ParallelCoroScheduler::TaskGroupHandle ParallelCoroScheduler::ScheduleTaskGroup(
       statuses != nullptr ? std::shared_ptr<std::vector<TaskStatus>>(statuses, [](auto*) {})
                           : std::make_shared<std::vector<TaskStatus>>();
 
-  auto fut = std::async(std::launch::async,
-                        [task = group.Task(), cont = group.Continuation(),
-                         num_tasks = group.NumTasks(), task_ctx = std::move(task_ctx),
-                         statuses = statuses_shared]() mutable -> Result<TaskStatus> {
-                          GroupRun run(std::move(task), std::move(task_ctx), num_tasks);
-                          return RunGroup(run, cont, statuses.get());
-                        });
+  auto fut = std::async(
+      std::launch::async,
+      [task = group.Task(), cont = group.Continuation(), num_tasks = group.NumTasks(),
+       task_ctx = std::move(task_ctx), statuses = statuses_shared,
+       record = statuses != nullptr]() mutable -> Result<TaskStatus> {
+        // Statuses are recorded only on request: a long-running group
+        // would otherwise keep every step's status until it finishes.
+        GroupRun run(std::move(task), std::move(task_ctx), num_tasks, record);
+        return RunGroup(run, cont, statuses.get());
+      });
 
   return TaskGroupHandle{std::move(fut), std::move(statuses_shared)};
 }

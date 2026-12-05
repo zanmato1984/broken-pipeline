@@ -41,7 +41,7 @@ namespace {
 
 /// Runs task instance `task_id` to completion on the calling thread.
 Result<TaskStatus> RunTask(const Task& task, const TaskContext& task_ctx, TaskId task_id,
-                           std::vector<TaskStatus>& status_log,
+                           std::vector<TaskStatus>* status_log,
                            detail::GroupCancellation& cancellation) {
   Result<TaskStatus> result = TaskStatus::Continue();
   while (true) {
@@ -67,7 +67,9 @@ Result<TaskStatus> RunTask(const Task& task, const TaskContext& task_ctx, TaskId
       cancellation.Cancel();
       return result;
     }
-    status_log.push_back(*result);
+    if (status_log != nullptr) {
+      status_log->push_back(*result);
+    }
     if (result->IsFinished() || result->IsCancelled()) {
       return result;
     }
@@ -89,11 +91,14 @@ NaiveParallelScheduler::TaskGroupHandle NaiveParallelScheduler::ScheduleTaskGrou
   task_statuses.reserve(num_tasks);
   tasks.reserve(num_tasks);
   for (TaskId task_id = 0; task_id < num_tasks; ++task_id) {
-    auto status_log = std::make_shared<std::vector<TaskStatus>>();
+    // Statuses are recorded only on request: a long-running group would otherwise keep
+    // every step's status (and awaiter) until it finishes.
+    auto status_log =
+        statuses != nullptr ? std::make_shared<std::vector<TaskStatus>>() : nullptr;
     task_statuses.push_back(status_log);
     tasks.push_back(std::async(std::launch::async, [task = group.Task(), task_ctx,
                                                     task_id, status_log, cancellation]() {
-      return RunTask(task, task_ctx, task_id, *status_log, *cancellation);
+      return RunTask(task, task_ctx, task_id, status_log.get(), *cancellation);
     }));
   }
 

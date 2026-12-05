@@ -568,4 +568,123 @@ TEST(AsyncDualPoolSchedulerTest, MoveWhileRunning) {
   EXPECT_TRUE(result->IsFinished());
 }
 
+TYPED_TEST(ScheduleTest, StatusesAreRecordedOnlyOnRequest) {
+  constexpr std::size_t num_tasks = 2;
+  constexpr int steps_per_task = 5;
+  std::vector<int> steps(num_tasks, 0);
+  Task task("Task", [&](const TaskContext&, TaskId task_id) -> Result<TaskStatus> {
+    return ++steps[task_id] < steps_per_task ? TaskStatus::Continue()
+                                             : TaskStatus::Finished();
+  });
+  TaskGroup group("Group", std::move(task), num_tasks);
+  TypeParam holder;
+
+  auto unrecorded =
+      holder.scheduler.ScheduleTaskGroup(group, holder.scheduler.MakeTaskContext());
+  ASSERT_OK(holder.scheduler.WaitTaskGroup(unrecorded));
+  EXPECT_TRUE(unrecorded.statuses->empty());
+
+  std::fill(steps.begin(), steps.end(), 0);
+  std::vector<TaskStatus> statuses;
+  auto recorded = holder.scheduler.ScheduleTaskGroup(
+      group, holder.scheduler.MakeTaskContext(), &statuses);
+  ASSERT_OK(holder.scheduler.WaitTaskGroup(recorded));
+  EXPECT_EQ(statuses.size(), num_tasks * steps_per_task);
+}
+
+// Two threads wait on two groups at once; the group being driven can only finish
+// after a resumer fired from a third thread, and the other group waits on it. A
+// wake-up delivered to the wrong waiting thread used to hang both.
+TEST(SequentialCoroSchedulerTest, ConcurrentWaitersDoNotLoseWakeUps) {
+  for (int round = 0; round < 50; ++round) {
+    SequentialCoroScheduler scheduler;
+    std::shared_ptr<Resumer> resumer_a, resumer_b;
+    std::mutex mutex;
+    std::condition_variable cv;
+
+    Task task_a("A", [&](const TaskContext& task_ctx, TaskId) -> Result<TaskStatus> {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (resumer_a == nullptr) {
+        ARROW_ASSIGN_OR_RAISE(auto blocked, BlockOnNewResumer(task_ctx));
+        resumer_a = std::move(blocked.first);
+        cv.notify_all();
+        return std::move(blocked.second);
+      }
+      if (resumer_b != nullptr) {
+        resumer_b->Resume();  // B can finish only after A resumed
+      }
+      return resumer_b != nullptr ? TaskStatus::Finished() : TaskStatus::Continue();
+    });
+    Task task_b("B", [&](const TaskContext& task_ctx, TaskId) -> Result<TaskStatus> {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (resumer_b == nullptr) {
+        ARROW_ASSIGN_OR_RAISE(auto blocked, BlockOnNewResumer(task_ctx));
+        resumer_b = std::move(blocked.first);
+        cv.notify_all();
+        return std::move(blocked.second);
+      }
+      return TaskStatus::Finished();
+    });
+
+    auto handle_a = scheduler.ScheduleTaskGroup(TaskGroup("A", std::move(task_a), 1),
+                                                scheduler.MakeTaskContext());
+    auto handle_b = scheduler.ScheduleTaskGroup(TaskGroup("B", std::move(task_b), 1),
+                                                scheduler.MakeTaskContext());
+    auto wait_a =
+        std::async(std::launch::async, [&] { return scheduler.WaitTaskGroup(handle_a); });
+    auto wait_b =
+        std::async(std::launch::async, [&] { return scheduler.WaitTaskGroup(handle_b); });
+    {
+      std::unique_lock<std::mutex> lock(mutex);
+      ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(10), [&] {
+        return resumer_a != nullptr && resumer_b != nullptr;
+      }));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    resumer_a->Resume();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const bool done = wait_a.wait_until(deadline) == std::future_status::ready &&
+                      wait_b.wait_until(deadline) == std::future_status::ready;
+    if (!done) {
+      resumer_b->Resume();  // unhang before failing
+      FAIL() << "round " << round << ": waiters hung";
+    }
+    ASSERT_OK(wait_a.get());
+    ASSERT_OK(wait_b.get());
+  }
+}
+
+// Dropping a group's handle without waiting, while another thread drives the shared
+// engine (and so may be running that group's coroutines), cancels the group and sees
+// it through instead of destroying coroutines that are running.
+TEST(SequentialCoroSchedulerTest, DroppingAHandleWhileTheEngineRunsIsSafe) {
+  SequentialCoroScheduler scheduler;
+  std::atomic_bool stop_driver = false;
+  Task driver("Driver", [&](const TaskContext&, TaskId) -> Result<TaskStatus> {
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
+    return stop_driver ? TaskStatus::Finished() : TaskStatus::Continue();
+  });
+  auto driver_handle = scheduler.ScheduleTaskGroup(
+      TaskGroup("Driver", std::move(driver), 1), scheduler.MakeTaskContext());
+  auto driving = std::async(std::launch::async,
+                            [&] { return scheduler.WaitTaskGroup(driver_handle); });
+
+  std::atomic<int> dropped_steps = 0;
+  for (int round = 0; round < 20; ++round) {
+    Task task("Dropped", [&](const TaskContext&, TaskId) -> Result<TaskStatus> {
+      ++dropped_steps;
+      std::this_thread::sleep_for(std::chrono::microseconds(50));
+      return TaskStatus::Continue();  // never finishes on its own
+    });
+    auto handle = scheduler.ScheduleTaskGroup(TaskGroup("Dropped", std::move(task), 4),
+                                              scheduler.MakeTaskContext());
+    std::this_thread::sleep_for(std::chrono::microseconds(200 * (round % 4)));
+  }  // each handle is dropped here, mid-run
+
+  stop_driver = true;
+  ASSERT_EQ(driving.wait_for(std::chrono::seconds(20)), std::future_status::ready);
+  ASSERT_OK(driving.get());
+}
+
 }  // namespace bp::schedule::test

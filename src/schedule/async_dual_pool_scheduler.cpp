@@ -53,7 +53,9 @@ struct AsyncDualPoolScheduler::TaskState {
       cancellation->Cancel();
       return;
     }
-    status_log->push_back(*result);
+    if (status_log != nullptr) {
+      status_log->push_back(*result);
+    }
   }
 };
 
@@ -150,7 +152,10 @@ AsyncDualPoolScheduler::TaskGroupHandle AsyncDualPoolScheduler::ScheduleTaskGrou
   task_statuses.reserve(num_tasks);
   task_futures.reserve(num_tasks);
   for (TaskId task_id = 0; task_id < num_tasks; ++task_id) {
-    auto status_log = std::make_shared<std::vector<TaskStatus>>();
+    // Statuses are recorded only on request: a long-running group would otherwise keep
+    // every step's status (and awaiter) until it finishes.
+    auto status_log =
+        statuses != nullptr ? std::make_shared<std::vector<TaskStatus>>() : nullptr;
     task_statuses.push_back(status_log);
     task_futures.push_back(MakeTaskFuture(std::make_shared<TaskState>(
         group.Task(), task_ctx, task_id, std::move(status_log), cancellation)));

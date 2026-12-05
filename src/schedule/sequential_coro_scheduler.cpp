@@ -94,7 +94,9 @@ class SequentialCoroEngine {
       return;
     }
     EnqueueLocked(entry);
-    cv_.notify_one();
+    // All: the driving thread and threads waiting for their own group share cv_, and
+    // only the driver can run the entry.
+    cv_.notify_all();
   }
 
   void Register(SequentialCoroHandle* handle);
@@ -138,7 +140,14 @@ class SequentialCoroHandle {
     Engine().Register(this);
   }
 
-  ~SequentialCoroHandle() { Engine().Unregister(this); }
+  ~SequentialCoroHandle() {
+    // Another thread may be driving the engine, and running this group's coroutines,
+    // right now. Cancel the group and see it through before they are destroyed:
+    // parked task instances are woken, the others stop at their next step.
+    cancellation_.Cancel();
+    (void)Engine().WaitFor(this);
+    Engine().Unregister(this);
+  }
 
   Result<TaskStatus> Wait() { return Engine().WaitFor(this); }
 
@@ -194,7 +203,7 @@ detail::TaskCoro detail::MakeTaskCoro(detail::SequentialCoroHandle& owner,
   };
 
   auto& result = owner.state_.results[task_id];
-  auto& status_log = *owner.state_.task_statuses[task_id];
+  auto* status_log = owner.state_.task_statuses[task_id].get();  // null: not recorded
   auto& cancellation = owner.cancellation_;
 
   while (true) {
@@ -224,7 +233,9 @@ detail::TaskCoro detail::MakeTaskCoro(detail::SequentialCoroHandle& owner,
       cancellation.Cancel();
       co_return;
     }
-    status_log.push_back(*result);
+    if (status_log != nullptr) {
+      status_log->push_back(*result);
+    }
     if (result->IsFinished() || result->IsCancelled()) {
       co_return;
     }
@@ -240,7 +251,9 @@ void detail::SequentialCoroHandle::Initialize() {
   state_.task_statuses.reserve(num_tasks_);
   state_.coros.reserve(num_tasks_);
   for (TaskId i = 0; i < num_tasks_; ++i) {
-    state_.task_statuses.push_back(std::make_shared<std::vector<TaskStatus>>());
+    state_.task_statuses.push_back(state_.statuses != nullptr
+                                       ? std::make_shared<std::vector<TaskStatus>>()
+                                       : nullptr);
   }
   for (TaskId i = 0; i < num_tasks_; ++i) {
     state_.coros.push_back(MakeTaskCoro(*this, i));
@@ -418,9 +431,11 @@ SequentialCoroScheduler::TaskGroupHandle SequentialCoroScheduler::ScheduleTaskGr
       statuses != nullptr ? std::shared_ptr<std::vector<TaskStatus>>(statuses, [](auto*) {})
                           : std::make_shared<std::vector<TaskStatus>>();
 
+  // Statuses are recorded only on request: a long-running group would otherwise keep
+  // every step's status (and awaiter) until it finishes.
   auto handle = std::make_shared<detail::SequentialCoroHandle>(
       group.Task(), std::move(task_ctx), group.Continuation(), group.NumTasks(),
-      statuses_shared);
+      statuses != nullptr ? statuses_shared : nullptr);
 
   return TaskGroupHandle{std::move(handle), std::move(statuses_shared)};
 }
