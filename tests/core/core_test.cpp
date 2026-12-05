@@ -782,7 +782,8 @@ TEST(CoreCompileTest, StagesComeAfterEveryFeederOfASharedPipe) {
   // PX is fed in stages 0 (both channels), 1 (SQ -> R -> PX) and 2 (SR -> PX), so SX
   // runs in stage 3; PY is fed in stages 0 to 3, so SY runs in stage 4.
   using Names = std::vector<std::vector<std::string>>;
-  EXPECT_EQ(StageSources(exec),
+  // The checks below index the stages.
+  ASSERT_EQ(StageSources(exec),
             (Names{{"SrcA", "SrcB"}, {"SQ"}, {"SR"}, {"SX"}, {"SY"}}));
   auto pipes_of = [&](std::size_t stage_id) {
     std::vector<std::string> names;
