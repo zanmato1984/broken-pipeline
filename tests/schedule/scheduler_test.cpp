@@ -1972,4 +1972,107 @@ TYPED_TEST(ScheduleTest, AFailureHookThatThrowsDoesNotKeepTheGroupFromBeingCance
                std::runtime_error);
 }
 
+/// The callable of a task, or of a continuation, whose copy throws once a number of
+/// copies were made and enough task instances are blocked. Each task instance blocks on
+/// a resumer until `Unstick()`.
+class CopiesMayThrow {
+ public:
+  struct State {
+    /// Copies of the task's callable, and of the continuation's, that may still be
+    /// made before one throws; -1: any number.
+    std::atomic<int> task_copies = -1;
+    std::atomic<int> continuation_copies = -1;
+    /// The copy that throws waits until this many task instances are blocked.
+    std::size_t throw_once_blocked = 0;
+    std::atomic<std::size_t> blocked = 0;
+    std::mutex mutex;
+    std::vector<std::shared_ptr<Resumer>> resumers;
+    bool unstick = false;
+
+    void Unstick() {
+      std::lock_guard<std::mutex> lock(mutex);
+      unstick = true;
+      for (auto& resumer : resumers) {
+        resumer->Resume();
+      }
+    }
+  };
+
+  CopiesMayThrow(std::shared_ptr<State> state, bool continuation)
+      : state_(std::move(state)), continuation_(continuation) {}
+  CopiesMayThrow(const CopiesMayThrow& other)
+      : state_(other.state_), continuation_(other.continuation_) {
+    auto& copies = continuation_ ? state_->continuation_copies : state_->task_copies;
+    if (copies.load() >= 0 && copies-- == 0) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (state_->blocked < state_->throw_once_blocked &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+      }
+      throw std::runtime_error("copy failed");
+    }
+  }
+  CopiesMayThrow(CopiesMayThrow&&) noexcept = default;
+  CopiesMayThrow& operator=(const CopiesMayThrow&) = delete;
+  CopiesMayThrow& operator=(CopiesMayThrow&&) = delete;
+
+  Result<TaskStatus> operator()(const TaskContext& task_ctx, TaskId) const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (state_->unstick) {
+      return TaskStatus::Finished();
+    }
+    ARROW_ASSIGN_OR_RAISE(auto blocking, BlockOnNewResumer(task_ctx));
+    state_->resumers.push_back(std::move(blocking.first));
+    ++state_->blocked;
+    return std::move(blocking.second);
+  }
+  Result<TaskStatus> operator()(const TaskContext&) const {
+    return TaskStatus::Finished();
+  }
+
+ private:
+  std::shared_ptr<State> state_;
+  bool continuation_;
+};
+
+// Issue #6, suspected bug 5: `NaiveParallelScheduler::ScheduleTaskGroup` throws partway
+// when a thread cannot start, or here when copying the task (or the continuation) for
+// it throws. The task instances started by then are blocked: it cancels them before
+// releasing their futures, which wait for them, and the exception reaches the caller.
+TEST(NaiveParallelSchedulerTest, SchedulingThatThrowsPartwayCancelsWhatItStarted) {
+  constexpr std::size_t kNumTasks = 4;
+  for (const bool in_continuation : {false, true}) {
+    SCOPED_TRACE(in_continuation ? "the continuation's copy throws"
+                                 : "a task's copy throws");
+    NaiveParallelScheduler scheduler;
+    auto state = std::make_shared<CopiesMayThrow::State>();
+    TaskGroup group("Group", Task("Task", CopiesMayThrow(state, false)), kNumTasks,
+                    Continuation("Cont", CopiesMayThrow(state, true)));
+    // Scheduling copies the task as it starts each task instance, then the
+    // continuation.
+    if (in_continuation) {
+      state->continuation_copies = 0;
+      state->throw_once_blocked = kNumTasks;
+    } else {
+      state->task_copies = 1;  // that of the second task instance throws
+      state->throw_once_blocked = 1;
+    }
+
+    auto scheduling = std::async(std::launch::async, [&]() -> std::string {
+      try {
+        auto handle = scheduler.ScheduleTaskGroup(group, scheduler.MakeTaskContext());
+        return "did not throw";
+      } catch (const std::runtime_error& e) {
+        return e.what();
+      }
+    });
+    if (scheduling.wait_for(std::chrono::seconds(20)) != std::future_status::ready) {
+      state->Unstick();
+      ADD_FAILURE() << "the task instances started were not cancelled";
+    }
+    EXPECT_EQ(scheduling.get(), "copy failed");
+    EXPECT_GE(state->blocked, in_continuation ? kNumTasks : 1);
+  }
+}
+
 }  // namespace bp::schedule::test

@@ -89,34 +89,47 @@ NaiveParallelScheduler::TaskGroupHandle NaiveParallelScheduler::ScheduleTaskGrou
   const auto num_tasks = group.NumTasks();
   auto cancellation = std::make_shared<detail::GroupCancellation>(num_tasks);
   std::vector<std::shared_ptr<std::vector<TaskStatus>>> task_statuses;
-  std::vector<std::future<Result<TaskStatus>>> tasks;
+  // Shared with the group's thread, so that this frame owns the futures until it has
+  // started that thread (see below).
+  auto tasks = std::make_shared<std::vector<std::future<Result<TaskStatus>>>>();
   task_statuses.reserve(num_tasks);
-  tasks.reserve(num_tasks);
-  for (TaskId task_id = 0; task_id < num_tasks; ++task_id) {
-    // Statuses are recorded only on request: a long-running group would otherwise keep
-    // every step's status (and awaiter) until it finishes.
-    auto status_log =
-        statuses != nullptr ? std::make_shared<std::vector<TaskStatus>>() : nullptr;
-    task_statuses.push_back(status_log);
-    tasks.push_back(std::async(std::launch::async, [task = group.Task(), task_ctx,
-                                                    task_id, status_log, cancellation]() {
-      return RunTask(task, task_ctx, task_id, status_log.get(), *cancellation);
-    }));
-  }
+  tasks->reserve(num_tasks);
+  std::future<Result<TaskStatus>> fut;
+  try {
+    for (TaskId task_id = 0; task_id < num_tasks; ++task_id) {
+      // Statuses are recorded only on request: a long-running group would otherwise
+      // keep every step's status (and awaiter) until it finishes.
+      auto status_log =
+          statuses != nullptr ? std::make_shared<std::vector<TaskStatus>>() : nullptr;
+      task_statuses.push_back(status_log);
+      tasks->push_back(std::async(
+          std::launch::async,
+          [task = group.Task(), task_ctx, task_id, status_log, cancellation]() {
+            return RunTask(task, task_ctx, task_id, status_log.get(), *cancellation);
+          }));
+    }
 
-  auto fut = std::async(
-      std::launch::async,
-      [tasks = std::move(tasks), cont = group.Continuation(), task_ctx,
-       statuses = statuses_shared, task_statuses = std::move(task_statuses),
-       cancellation]() mutable -> Result<TaskStatus> {
-        std::vector<Result<TaskStatus>> results;
-        results.reserve(tasks.size());
-        for (auto& task : tasks) {
-          results.push_back(task.get());
-        }
-        return detail::FinishTaskGroup(results, cont, task_ctx, task_statuses,
-                                       statuses.get(), cancellation->FirstFailure());
-      });
+    fut = std::async(
+        std::launch::async,
+        [tasks, cont = group.Continuation(), task_ctx, statuses = statuses_shared,
+         task_statuses = std::move(task_statuses),
+         cancellation]() mutable -> Result<TaskStatus> {
+          std::vector<Result<TaskStatus>> results;
+          results.reserve(tasks->size());
+          for (auto& task : *tasks) {
+            results.push_back(task.get());
+          }
+          return detail::FinishTaskGroup(results, cont, task_ctx, task_statuses,
+                                         statuses.get(), cancellation->FirstFailure());
+        });
+  } catch (...) {
+    // A thread could not start (or a copy threw) partway: the futures created so far
+    // wait for their task instances when `tasks` is released, as this throws. Cancel
+    // the group first, so that those instances end instead of running on, or staying
+    // blocked, forever.
+    cancellation->Cancel();
+    throw;
+  }
 
   return TaskGroupHandle(std::move(fut), std::move(statuses_shared),
                          std::move(cancellation));
