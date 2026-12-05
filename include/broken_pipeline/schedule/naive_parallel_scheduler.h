@@ -28,6 +28,7 @@
 #include "traits.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <future>
 #include <memory>
@@ -94,15 +95,19 @@ class NaiveParallelScheduler {
   /// cancelling a finished group has no effect.
   void CancelTaskGroup(const TaskGroupHandle& handle) const;
 
-  /// @brief Calls `hook` once, as soon as a task instance of the group fails (returns
-  /// an error or throws): on the thread that runs that task instance, before the group
-  /// is cancelled, or at once on this thread if one failed already. Never called if
-  /// none fails (an error from the group's continuation is reported only by
+  /// @brief Calls `hook(sequence)` once, as soon as a task instance of the group fails
+  /// (returns an error or throws): on the thread that runs that task instance, before
+  /// the group is cancelled, or at once on this thread if one failed already. Never
+  /// called if none fails (an error from the group's continuation is reported only by
   /// `WaitTaskGroup`). `hook` must be quick and must not wait for a group. Thread-safe.
   ///
-  /// `RunPipeline` uses it to report the failure that happened first, rather than the
-  /// group that ended first.
-  void OnFirstFailure(const TaskGroupHandle& handle, std::function<void()> hook) const;
+  /// `sequence` orders the failure in time among the task failures of every group in
+  /// the process: a smaller number was taken earlier. It is taken when the failure
+  /// happens, so a hook registered after the group failed gets the failure's number,
+  /// not one of its own. `RunPipeline` uses it to report the failure that happened
+  /// first, rather than the group that ended first or was watched first.
+  void OnFirstFailure(const TaskGroupHandle& handle,
+                      std::function<void(std::uint64_t)> hook) const;
 
   /// @brief Convenience helper to schedule a TaskGroup and wait for completion.
   Result<TaskStatus> ScheduleAndWait(const TaskGroup& group,

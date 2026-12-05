@@ -242,8 +242,8 @@ void AsyncDualPoolScheduler::CancelTaskGroup(const TaskGroupHandle& handle) cons
   }
 }
 
-void AsyncDualPoolScheduler::OnFirstFailure(const TaskGroupHandle& handle,
-                                            std::function<void()> hook) const {
+void AsyncDualPoolScheduler::OnFirstFailure(
+    const TaskGroupHandle& handle, std::function<void(std::uint64_t)> hook) const {
   if (handle.cancellation != nullptr) {
     handle.cancellation->OnFirstFailure(std::move(hook));
   }

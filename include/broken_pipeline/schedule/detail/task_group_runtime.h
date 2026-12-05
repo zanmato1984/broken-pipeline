@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -32,6 +33,12 @@
 #include <vector>
 
 namespace bp::schedule::detail {
+
+/// @brief Takes the next number of a process-wide sequence that orders task failures
+/// in time: of two numbers, the smaller was taken first. `GroupCancellation::Fail`
+/// takes one as a group records its first failure; `RunPipeline` takes one as it sees a
+/// group end other than `Finished`. Thread-safe.
+std::uint64_t NextFailureSequence() noexcept;
 
 /// @brief Cancellation shared by the task instances of one scheduled task group.
 ///
@@ -70,36 +77,43 @@ class GroupCancellation {
 
   /// @brief Records that task `task_id` failed, then cancels the group. The first task
   /// to fail is the one whose error the group reports (see `FinishTaskGroup`); its
-  /// failure runs the hooks of `OnFirstFailure()` first.
+  /// failure takes a number of `NextFailureSequence()` and runs the hooks of
+  /// `OnFirstFailure()` with it first.
   void Fail(TaskId task_id) {
     TaskId none = kNoTask;
     if (first_failure_.compare_exchange_strong(none, task_id,
                                                std::memory_order_acq_rel)) {
-      std::vector<std::function<void()>> hooks;
+      const auto sequence = NextFailureSequence();
+      std::vector<std::function<void(std::uint64_t)>> hooks;
       {
         std::lock_guard<std::mutex> lock(mutex_);
         failed_ = true;
+        failure_sequence_ = sequence;
         hooks.swap(failure_hooks_);
       }
       for (auto& hook : hooks) {
-        hook();
+        hook(sequence);
       }
     }
     Cancel();
   }
 
-  /// @brief Runs `hook` once, when a task of the group first fails: on the thread that
-  /// records the failure, before the group is cancelled, or at once on this thread if
-  /// a task failed already. Never runs if no task fails.
-  void OnFirstFailure(std::function<void()> hook) {
+  /// @brief Runs `hook(sequence)` once, when a task of the group first fails: on the
+  /// thread that records the failure, before the group is cancelled, or at once on this
+  /// thread if a task failed already. Either way `sequence` is the number the failure
+  /// took when it was recorded, so a hook registered late still orders it by when it
+  /// happened. Never runs if no task fails.
+  void OnFirstFailure(std::function<void(std::uint64_t)> hook) {
+    std::uint64_t sequence = 0;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (!failed_) {
         failure_hooks_.push_back(std::move(hook));
         return;
       }
+      sequence = failure_sequence_;
     }
-    hook();
+    hook(sequence);
   }
 
   /// @brief The task that failed first, if any.
@@ -134,7 +148,9 @@ class GroupCancellation {
   std::vector<std::function<void()>> interrupts_;
   /// Set, under `mutex_`, once the first failure's hooks were taken.
   bool failed_ = false;
-  std::vector<std::function<void()>> failure_hooks_;
+  /// The first failure's number of `NextFailureSequence()`, once `failed_`.
+  std::uint64_t failure_sequence_ = 0;
+  std::vector<std::function<void(std::uint64_t)>> failure_hooks_;
 };
 
 /// @brief Runs one step of `task`, reporting a thrown exception as an error.

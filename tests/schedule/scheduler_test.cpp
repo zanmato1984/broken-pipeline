@@ -32,6 +32,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <future>
 #include <memory>
@@ -1407,7 +1408,9 @@ TYPED_TEST(ScheduleTest, RunPipelineReportsTheFailureThatHappenedFirst) {
 }
 
 // A scheduler calls `OnFirstFailure` hooks once, when the first task instance fails,
-// and at once for a hook registered after that; never for a group that finishes.
+// and at once for a hook registered after that; never for a group that finishes. Each
+// gets the number the failure took when it happened, and a later failure (of any group)
+// takes a larger one.
 TYPED_TEST(ScheduleTest, OnFirstFailureRunsOnceWhenATaskFails) {
   TypeParam holder;
   std::atomic<bool> fail = false;
@@ -1418,16 +1421,33 @@ TYPED_TEST(ScheduleTest, OnFirstFailureRunsOnceWhenATaskFails) {
     }
     return Status::Invalid("failed");
   });
-  auto handle = holder.scheduler.ScheduleTaskGroup(
-      TaskGroup("FailOnRequest", std::move(task), 3), holder.scheduler.MakeTaskContext());
+  auto handle = holder.scheduler.ScheduleTaskGroup(TaskGroup("FailOnRequest", task, 3),
+                                                   holder.scheduler.MakeTaskContext());
   std::atomic<int> before = 0;
-  holder.scheduler.OnFirstFailure(handle, [&before] { ++before; });
+  std::atomic<std::uint64_t> before_sequence = 0;
+  holder.scheduler.OnFirstFailure(handle, [&](std::uint64_t sequence) {
+    before_sequence = sequence;
+    ++before;
+  });
   fail = true;
   ASSERT_FALSE(holder.scheduler.WaitTaskGroup(handle).ok());
   EXPECT_EQ(before, 1);
   int after = 0;
-  holder.scheduler.OnFirstFailure(handle, [&after] { ++after; });
+  std::uint64_t after_sequence = 0;
+  holder.scheduler.OnFirstFailure(handle, [&](std::uint64_t sequence) {
+    after_sequence = sequence;
+    ++after;
+  });
   EXPECT_EQ(after, 1);
+  EXPECT_EQ(after_sequence, before_sequence);
+
+  auto later = holder.scheduler.ScheduleTaskGroup(TaskGroup("FailOnRequest", task, 1),
+                                                  holder.scheduler.MakeTaskContext());
+  ASSERT_FALSE(holder.scheduler.WaitTaskGroup(later).ok());
+  std::uint64_t later_sequence = 0;
+  holder.scheduler.OnFirstFailure(
+      later, [&](std::uint64_t sequence) { later_sequence = sequence; });
+  EXPECT_GT(later_sequence, before_sequence);
 
   Task finish("Finish", [](const TaskContext&, TaskId) -> Result<TaskStatus> {
     return TaskStatus::Finished();
@@ -1435,7 +1455,7 @@ TYPED_TEST(ScheduleTest, OnFirstFailureRunsOnceWhenATaskFails) {
   auto finished = holder.scheduler.ScheduleTaskGroup(
       TaskGroup("Finish", std::move(finish), 3), holder.scheduler.MakeTaskContext());
   int never = 0;
-  holder.scheduler.OnFirstFailure(finished, [&never] { ++never; });
+  holder.scheduler.OnFirstFailure(finished, [&never](std::uint64_t) { ++never; });
   ASSERT_OK(holder.scheduler.WaitTaskGroup(finished));
   EXPECT_EQ(never, 0);
 }
@@ -1510,6 +1530,169 @@ TEST(SequentialCoroTest, AGroupWithoutTasksCompletesOnTheEngine) {
     ASSERT_FALSE(result.ok());
     EXPECT_EQ(result.status().message(), "from the continuation");
   }
+}
+
+// --- Issue #6: bugs in the bundled schedulers and RunPipeline -----------------------
+
+/// What `WatchesTheFrontendLate` and the operators of its test share.
+struct LateWatch {
+  /// The frontend's failure was recorded (its number taken).
+  std::atomic<bool> frontend_failed = false;
+  /// A hook `RunPipeline` registered ran: the sink backend's.
+  std::atomic<bool> hook_ran = false;
+};
+
+/// Forwards to `Scheduler`, but returns from scheduling the group named "Frontend" only
+/// once a hook `RunPipeline` registered before has run: that of the sink's backend,
+/// which fails because the frontend did. So `RunPipeline` registers the frontend's hook
+/// only after the backend's failure was reported, although the frontend failed first.
+/// (With a big frontend, starting it takes long enough for this to happen by itself.)
+template <typename Scheduler>
+class WatchesTheFrontendLate {
+ public:
+  using TaskGroupHandle = typename Scheduler::TaskGroupHandle;
+
+  WatchesTheFrontendLate(Scheduler& scheduler, LateWatch& watch)
+      : scheduler_(scheduler), watch_(watch) {}
+
+  TaskGroupHandle ScheduleTaskGroup(const TaskGroup& group, TaskContext task_ctx) const {
+    auto handle = scheduler_.ScheduleTaskGroup(group, std::move(task_ctx));
+    if (group.Name() == "Frontend") {
+      scheduler_.OnFirstFailure(handle,
+                                [this](std::uint64_t) { watch_.frontend_failed = true; });
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (!watch_.hook_ran && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    }
+    return handle;
+  }
+  Result<TaskStatus> WaitTaskGroup(TaskGroupHandle& handle) const {
+    return scheduler_.WaitTaskGroup(handle);
+  }
+  void CancelTaskGroup(const TaskGroupHandle& handle) const {
+    scheduler_.CancelTaskGroup(handle);
+  }
+  void OnFirstFailure(const TaskGroupHandle& handle,
+                      std::function<void(std::uint64_t)> hook) const {
+    scheduler_.OnFirstFailure(handle,
+                              [this, hook = std::move(hook)](std::uint64_t sequence) {
+                                hook(sequence);
+                                watch_.hook_ran = true;
+                              });
+  }
+
+ private:
+  Scheduler& scheduler_;
+  LateWatch& watch_;
+};
+
+/// A source whose frontend's task 0 fails at once: the root cause.
+class FrontendFailsAtOnce final : public SourceOp {
+ public:
+  PipelineSource Source() override {
+    return [](const TaskContext&, ThreadId) -> OpResult { return OpOutput::Finished(); };
+  }
+  std::vector<TaskGroup> Frontend() override {
+    Task task("Frontend", [](const TaskContext&, TaskId task_id) -> Result<TaskStatus> {
+      if (task_id == 0) {
+        return Status::Invalid("frontend: the root cause");
+      }
+      return TaskStatus::Finished();
+    });
+    return {TaskGroup("Frontend", std::move(task), 4)};
+  }
+};
+
+/// A sink whose backend fails once the frontend's failure was recorded: a consequence.
+class BackendFailsAfterTheFrontend final : public SinkOp {
+ public:
+  explicit BackendFailsAfterTheFrontend(const LateWatch& watch) : watch_(watch) {}
+  PipelineSink Sink() override {
+    return [](const TaskContext&, ThreadId, std::optional<Batch>) -> OpResult {
+      return OpOutput::PipeSinkNeedsMore();
+    };
+  }
+  std::optional<TaskGroup> Backend() override {
+    Task task("Backend",
+              [this](const TaskContext&, TaskId) -> Result<TaskStatus> {
+                if (!watch_.frontend_failed) {
+                  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                  return TaskStatus::Continue();
+                }
+                return Status::IOError("backend: a consequence");
+              },
+              {TaskHint::Type::IO});
+    return TaskGroup("Backend", std::move(task), 1);
+  }
+
+ private:
+  const LateWatch& watch_;
+};
+
+// Issue #6, bug 1: the frontend's task fails before `RunPipeline` registers the
+// frontend's failure hook, and the sink's backend fails because of it, before that
+// registration too. The run reports the frontend's error: the failure that happened
+// first, not the one whose hook was registered first.
+TYPED_TEST(ScheduleTest, RunPipelineOrdersAFailureByWhenItHappenedNotWhenItWasWatched) {
+  TypeParam holder;
+  LateWatch watch;
+  WatchesTheFrontendLate scheduler(holder.scheduler, watch);
+  FrontendFailsAtOnce source;
+  BackendFailsAfterTheFrontend sink(watch);
+  Pipeline pipeline("LateWatch", {{&source, {}}}, &sink);
+  auto exec = Compile(pipeline, 1);
+
+  auto result = RunPipeline(scheduler, exec, holder.scheduler.MakeTaskContext());
+  EXPECT_TRUE(watch.hook_ran) << "the backend's failure was not reported first";
+  ASSERT_FALSE(result.ok()) << result->ToString();
+  EXPECT_EQ(result.status().message(), "frontend: the root cause");
+}
+
+/// Forwards to `Scheduler` without its `OnFirstFailure`, as a host's scheduler might.
+template <typename Scheduler>
+class WithoutFailureHooks {
+ public:
+  using TaskGroupHandle = typename Scheduler::TaskGroupHandle;
+
+  explicit WithoutFailureHooks(Scheduler& scheduler) : scheduler_(scheduler) {}
+
+  TaskGroupHandle ScheduleTaskGroup(const TaskGroup& group, TaskContext task_ctx) const {
+    return scheduler_.ScheduleTaskGroup(group, std::move(task_ctx));
+  }
+  Result<TaskStatus> WaitTaskGroup(TaskGroupHandle& handle) const {
+    return scheduler_.WaitTaskGroup(handle);
+  }
+  void CancelTaskGroup(const TaskGroupHandle& handle) const {
+    scheduler_.CancelTaskGroup(handle);
+  }
+
+ private:
+  Scheduler& scheduler_;
+};
+
+// `RunPipeline` uses what each scheduler has: a mismatch would quietly lose a feature.
+static_assert(detail::ReportsFirstFailure<AsyncDualPoolScheduler>);
+static_assert(detail::ReportsFirstFailure<NaiveParallelScheduler>);
+static_assert(detail::ReportsFirstFailure<ParallelCoroScheduler>);
+static_assert(detail::ReportsFirstFailure<SequentialCoroScheduler>);
+static_assert(!detail::ReportsFirstFailure<WithoutFailureHooks<NaiveParallelScheduler>>);
+
+// Without `OnFirstFailure`, failures are ordered by when the run sees their groups end:
+// the backend that fails is reported, not the `Cancelled()` of the stage that its
+// failure cancelled, although the run waits for the stage.
+TYPED_TEST(ScheduleTest, RunPipelineWithoutFailureHooksOrdersFailuresByWhenGroupsEnd) {
+  SharedLog log;
+  StarvedSource source;
+  LoggedSum sink(log, /*blocking_backend=*/true);
+  Pipeline pipeline("Starved", {{&source, {}}}, &sink);
+  auto exec = Compile(pipeline, 2);
+
+  TypeParam holder;
+  WithoutFailureHooks scheduler(holder.scheduler);
+  auto result = RunPipeline(scheduler, exec, holder.scheduler.MakeTaskContext());
+  ASSERT_FALSE(result.ok()) << result->ToString();
+  EXPECT_EQ(result.status().message(), "fetch failed");
 }
 
 }  // namespace bp::schedule::test

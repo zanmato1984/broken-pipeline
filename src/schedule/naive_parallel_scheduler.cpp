@@ -136,8 +136,8 @@ void NaiveParallelScheduler::CancelTaskGroup(const TaskGroupHandle& handle) cons
   }
 }
 
-void NaiveParallelScheduler::OnFirstFailure(const TaskGroupHandle& handle,
-                                            std::function<void()> hook) const {
+void NaiveParallelScheduler::OnFirstFailure(
+    const TaskGroupHandle& handle, std::function<void(std::uint64_t)> hook) const {
   if (handle.cancellation != nullptr) {
     handle.cancellation->OnFirstFailure(std::move(hook));
   }
