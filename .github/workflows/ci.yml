@@ -87,7 +87,7 @@ jobs:
   # Core on macOS with Apple Clang, in Release (assertions off), plus the core benchmark.
   core-macos:
     name: core (macOS, Apple Clang, release) + benchmark
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
