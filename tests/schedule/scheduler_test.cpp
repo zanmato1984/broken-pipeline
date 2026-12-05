@@ -1808,4 +1808,110 @@ TEST(AsyncDualPoolSchedulerTest, AWaitOnTheOnlyWorkerIsRefusedNotADeadlock) {
   EXPECT_TRUE(status.IsFinished()) << status.ToString();
 }
 
+// Issue #6, bug 3: assigning over a handle that was not waited for, or erasing it from a
+// vector (which assigns the handles after it over it), cancels its group, although the
+// group is blocked on a resumer nothing resumes; moving a handle does not cancel the
+// group it takes along. NaiveParallel's and ParallelCoro's handles used to release
+// `future` first, which waits for the group's threads: forever.
+TYPED_TEST(ScheduleTest, AssigningOverOrErasingAHandleCancelsItsGroup) {
+  constexpr bool kSequential = std::is_same_v<TypeParam, SequentialCoroSchedulerHolder>;
+  TypeParam holder;
+  auto& scheduler = holder.scheduler;
+  std::mutex mutex;
+  std::vector<std::shared_ptr<Resumer>> resumers;
+  bool unstick = false;
+  std::atomic<std::size_t> blocked = 0;
+  std::vector<std::weak_ptr<int>> groups;
+  // A group of one task instance that blocks on a resumer, until `unstick`.
+  auto stuck = [&] {
+    auto alive = std::make_shared<int>(0);
+    groups.push_back(alive);
+    Task task("Stuck",
+              [&, alive](const TaskContext& task_ctx, TaskId) -> Result<TaskStatus> {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (unstick) {
+                  return TaskStatus::Finished();
+                }
+                ARROW_ASSIGN_OR_RAISE(auto blocking, BlockOnNewResumer(task_ctx));
+                resumers.push_back(std::move(blocking.first));
+                ++blocked;
+                return std::move(blocking.second);
+              });
+    return scheduler.ScheduleTaskGroup(TaskGroup("Stuck", std::move(task), 1),
+                                       scheduler.MakeTaskContext());
+  };
+  auto await_blocked = [&](std::size_t n) {
+    // A SequentialCoroScheduler group runs only while a thread waits for it.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!kSequential && blocked < n) {
+      ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "the groups did not block";
+      std::this_thread::yield();
+    }
+  };
+  // Runs `fn` on another thread; if it hangs, unsticks the groups and fails.
+  auto within_deadline = [&](const char* what, auto fn) {
+    auto done = std::async(std::launch::async, fn);
+    if (done.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        unstick = true;
+        for (auto& resumer : resumers) {
+          resumer->Resume();
+        }
+      }
+      ADD_FAILURE() << what << " hung";
+      done.get();
+      std::lock_guard<std::mutex> lock(mutex);
+      unstick = false;  // so that the next groups block again
+      return;
+    }
+    done.get();
+  };
+  auto freed = [&](std::size_t group) {
+    // An AsyncDualPoolScheduler group ends on the executors after it is cancelled.
+    for (int i = 0; i < 500 && !groups[group].expired(); ++i) {
+      std::this_thread::sleep_for(kTinySleep);
+    }
+    return groups[group].expired();
+  };
+
+  auto handle = stuck();
+  await_blocked(1);
+  within_deadline("assigning over a handle", [&] {
+    handle = scheduler.ScheduleTaskGroup(
+        TaskGroup("Quick",
+                  Task("Quick",
+                       [](const TaskContext&, TaskId) -> Result<TaskStatus> {
+                         return TaskStatus::Finished();
+                       }),
+                  1),
+        scheduler.MakeTaskContext());
+  });
+  EXPECT_TRUE(freed(0));
+  ASSERT_OK_AND_ASSIGN(auto status, scheduler.WaitTaskGroup(handle));
+  EXPECT_TRUE(status.IsFinished()) << status.ToString();
+
+  using Handle = typename decltype(holder.scheduler)::TaskGroupHandle;
+  std::vector<Handle> handles;
+  for (int i = 0; i < 3; ++i) {
+    handles.push_back(stuck());
+  }
+  await_blocked(4);
+  within_deadline("erasing a handle", [&] { handles.erase(handles.begin()); });
+  EXPECT_TRUE(freed(1));
+  // The groups the remaining handles took along were not cancelled: resumed, they
+  // finish.
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    unstick = true;
+    for (auto& resumer : resumers) {
+      resumer->Resume();
+    }
+  }
+  for (auto& moved : handles) {
+    ASSERT_OK_AND_ASSIGN(auto moved_status, scheduler.WaitTaskGroup(moved));
+    EXPECT_TRUE(moved_status.IsFinished()) << moved_status.ToString();
+  }
+}
+
 }  // namespace bp::schedule::test

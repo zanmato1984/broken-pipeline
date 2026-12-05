@@ -31,6 +31,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace bp::schedule::detail {
@@ -56,12 +57,36 @@ class ParallelCoroScheduler {
 
   /// @brief Handle returned by ScheduleTaskGroup for later waiting or inspection.
   struct TaskGroupHandle {
+    TaskGroupHandle() = default;
+    TaskGroupHandle(std::future<Result<TaskStatus>> group_future,
+                    std::shared_ptr<std::vector<TaskStatus>> group_statuses,
+                    std::shared_ptr<detail::GroupCancellation> group_cancellation)
+        : future(std::move(group_future)),
+          statuses(std::move(group_statuses)),
+          cancellation(group_cancellation),
+          cancel_on_drop(std::move(group_cancellation)) {}
+
+    TaskGroupHandle(TaskGroupHandle&&) noexcept = default;
+    /// Assigning over a handle that was not waited for cancels its group, then waits
+    /// for the group's threads to exit, as destroying it does. (Member-wise, releasing
+    /// `future` would wait first, for a group that may never end.)
+    TaskGroupHandle& operator=(TaskGroupHandle&& other) noexcept {
+      if (this != &other) {
+        cancel_on_drop = std::move(other.cancel_on_drop);  // cancels first
+        future = std::move(other.future);
+        statuses = std::move(other.statuses);
+        cancellation = std::move(other.cancellation);
+      }
+      return *this;
+    }
+
     std::future<Result<TaskStatus>> future;
     std::shared_ptr<std::vector<TaskStatus>> statuses;
     /// Cancels the group, see `CancelTaskGroup`.
     std::shared_ptr<detail::GroupCancellation> cancellation;
     /// Destroying a handle that was not waited for cancels its group, then waits for
-    /// the group's threads to exit (as `future`'s destructor does).
+    /// the group's threads to exit (as `future`'s destructor does): it is the last
+    /// member, so it is destroyed first.
     detail::CancelOnDrop cancel_on_drop;
   };
 

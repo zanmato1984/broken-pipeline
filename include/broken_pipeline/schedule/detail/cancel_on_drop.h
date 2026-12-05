@@ -30,7 +30,9 @@ class GroupCancellation;
 /// The schedulers' `TaskGroupHandle`s declare it as their last member, so that it runs
 /// before the rest of the handle is destroyed: a group that nobody can wait for any more
 /// is cancelled instead of running on, or blocking the handle's destructor, forever.
-/// Cancelling a group that already finished has no effect.
+/// Handles whose `future` waits for the group when released (`NaiveParallelScheduler`'s
+/// and `ParallelCoroScheduler`'s) also assign it first when assigned over. Cancelling a
+/// group that already finished has no effect.
 class CancelOnDrop {
  public:
   CancelOnDrop() = default;
