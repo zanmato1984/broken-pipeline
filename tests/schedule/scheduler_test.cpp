@@ -691,6 +691,30 @@ TEST(SequentialCoroSchedulerTest, DroppingAHandleWhileTheEngineRunsIsSafe) {
   ASSERT_OK(driving.get());
 }
 
+// Task 1 fails; task 0, already mid-step, fails afterwards because of it. The group
+// reports the root cause, not the error with the lowest task id.
+TYPED_TEST(ScheduleTest, TheFirstErrorToOccurIsReported) {
+  if constexpr (std::is_same_v<TypeParam, SequentialCoroSchedulerHolder>) {
+    GTEST_SKIP() << "steps never overlap: task 0 cannot be mid-step";
+  }
+  std::atomic_bool root_failed = false;
+  Task task("Cascade", [&](const TaskContext&, TaskId task_id) -> Result<TaskStatus> {
+    if (task_id == 1) {
+      root_failed = true;
+      return Status::UnknownError("root cause");
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!root_failed && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(kShortSleep);  // task 1's failure is recorded first
+    return Status::UnknownError("secondary");
+  });
+  auto result = this->ScheduleTask(std::move(task), 2);
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.status().message(), "root cause");
+}
+
 // --- A compiled pipeline on every scheduler ----------------------------------------
 
 /// A batch whose only content is its row count.

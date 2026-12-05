@@ -50,7 +50,7 @@ struct AsyncDualPoolScheduler::TaskState {
     }
     result = detail::InvokeTask(task, task_ctx, task_id);
     if (!result.ok()) {
-      cancellation->Cancel();
+      cancellation->Fail(task_id);
       return;
     }
     if (status_log != nullptr) {
@@ -119,7 +119,7 @@ AsyncDualPoolScheduler::TaskFuture AsyncDualPoolScheduler::MakeTaskFuture(
       auto awaiter =
           std::dynamic_pointer_cast<detail::FutureAwaiter>(state->result->GetAwaiter());
       if (awaiter == nullptr) {
-        state->cancellation->Cancel();
+        state->cancellation->Fail(state->task_id);
         state->result = Status::Invalid(
             "AsyncDualPoolScheduler expects awaiter type detail::FutureAwaiter");
         return folly::makeFuture();
@@ -179,8 +179,8 @@ AsyncDualPoolScheduler::TaskGroupHandle AsyncDualPoolScheduler::ScheduleTaskGrou
       folly::collectAll(std::move(task_futures))
           .via(cpu_executor_)
           .thenValue([cont = group.Continuation(), task_ctx, statuses = statuses_shared,
-                      task_statuses = std::move(task_statuses)](
-                         std::vector<folly::Try<Result<TaskStatus>>>&& tries)
+                      task_statuses = std::move(task_statuses),
+                      cancellation](std::vector<folly::Try<Result<TaskStatus>>>&& tries)
                          -> Result<TaskStatus> {
             std::vector<Result<TaskStatus>> results;
             results.reserve(tries.size());
@@ -193,7 +193,7 @@ AsyncDualPoolScheduler::TaskGroupHandle AsyncDualPoolScheduler::ScheduleTaskGrou
               }
             }
             return detail::FinishTaskGroup(results, cont, task_ctx, task_statuses,
-                                           statuses.get());
+                                           statuses.get(), cancellation->FirstFailure());
           })
           .semi();
 

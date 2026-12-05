@@ -68,6 +68,20 @@ class GroupCancellation {
     }
   }
 
+  /// @brief Records that task `task_id` failed, then cancels the group. The first task
+  /// to fail is the one whose error the group reports (see `FinishTaskGroup`).
+  void Fail(TaskId task_id) {
+    TaskId none = kNoTask;
+    first_failure_.compare_exchange_strong(none, task_id, std::memory_order_acq_rel);
+    Cancel();
+  }
+
+  /// @brief The task that failed first, if any.
+  std::optional<TaskId> FirstFailure() const {
+    const auto task_id = first_failure_.load(std::memory_order_acquire);
+    return task_id == kNoTask ? std::nullopt : std::optional<TaskId>(task_id);
+  }
+
   /// @brief Cancels the group and wakes every waiting task instance.
   void Cancel() {
     std::vector<std::function<void()>> interrupts;
@@ -86,8 +100,11 @@ class GroupCancellation {
   }
 
  private:
+  static constexpr TaskId kNoTask = static_cast<TaskId>(-1);
+
   std::mutex mutex_;
   std::atomic_bool cancelled_{false};
+  std::atomic<TaskId> first_failure_{kNoTask};
   std::vector<std::function<void()>> interrupts_;
 };
 
@@ -118,14 +135,16 @@ inline Result<TaskStatus> InvokeContinuation(const Continuation& cont,
 
 /// @brief Computes the result of a task group once every task instance is done.
 ///
-/// The result is the first error in task-id order, else `Cancelled()` if any task
+/// The result is the error of the first task to fail (`first_failure`: steps that were
+/// already running when the group was cancelled may fail too, often because of that
+/// first failure), else the first error in task-id order, else `Cancelled()` if any task
 /// instance was cancelled, else the continuation's result (`Finished()` without one).
 /// Per-task status logs are appended to `statuses` (if non-null) in task-id order.
 inline Result<TaskStatus> FinishTaskGroup(
     const std::vector<Result<TaskStatus>>& results,
     const std::optional<Continuation>& cont, const TaskContext& task_ctx,
     const std::vector<std::shared_ptr<std::vector<TaskStatus>>>& task_statuses,
-    std::vector<TaskStatus>* statuses) {
+    std::vector<TaskStatus>* statuses, std::optional<TaskId> first_failure) {
   if (statuses != nullptr) {
     for (const auto& per_task : task_statuses) {
       if (per_task != nullptr) {
@@ -134,6 +153,10 @@ inline Result<TaskStatus> FinishTaskGroup(
     }
   }
 
+  if (first_failure.has_value() && *first_failure < results.size() &&
+      !results[*first_failure].ok()) {
+    return results[*first_failure].status();
+  }
   bool any_cancelled = false;
   for (const auto& result : results) {
     if (!result.ok()) {

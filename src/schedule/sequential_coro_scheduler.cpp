@@ -189,7 +189,7 @@ void TaskCoro::promise_type::unhandled_exception() noexcept {
     owner.state_.results[task_id] =
         Status::UnknownError("SequentialCoroScheduler: unknown exception");
   }
-  owner.cancellation_.Cancel();
+  owner.cancellation_.Fail(task_id);
 }
 
 TaskCoro MakeTaskCoro(SequentialCoroHandle& owner, TaskId task_id);
@@ -213,7 +213,7 @@ detail::TaskCoro detail::MakeTaskCoro(detail::SequentialCoroHandle& owner,
       auto awaiter =
           std::dynamic_pointer_cast<detail::SingleThreadAwaiter>(result->GetAwaiter());
       if (awaiter == nullptr) {
-        cancellation.Cancel();
+        cancellation.Fail(task_id);
         result = Status::Invalid(
             "SequentialCoroScheduler expects awaiter type detail::SingleThreadAwaiter");
         co_return;
@@ -230,7 +230,7 @@ detail::TaskCoro detail::MakeTaskCoro(detail::SequentialCoroHandle& owner,
 
     result = detail::InvokeTask(owner.task_, owner.task_ctx_, task_id);
     if (!result.ok()) {
-      cancellation.Cancel();
+      cancellation.Fail(task_id);
       co_return;
     }
     if (status_log != nullptr) {
@@ -351,9 +351,9 @@ void detail::SequentialCoroEngine::FinalizeGroup(detail::SequentialCoroHandle* o
     owner->state_.finalizing = true;
   }
 
-  Result<TaskStatus> final =
-      FinishTaskGroup(owner->state_.results, owner->cont_, owner->task_ctx_,
-                      owner->state_.task_statuses, owner->state_.statuses.get());
+  Result<TaskStatus> final = FinishTaskGroup(
+      owner->state_.results, owner->cont_, owner->task_ctx_, owner->state_.task_statuses,
+      owner->state_.statuses.get(), owner->cancellation_.FirstFailure());
 
   {
     std::unique_lock<std::mutex> lock(mutex_);

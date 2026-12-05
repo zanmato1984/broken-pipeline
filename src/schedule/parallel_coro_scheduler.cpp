@@ -136,7 +136,7 @@ struct TaskCoro {
         run.results[task_id] =
             Status::UnknownError("ParallelCoroScheduler: unknown exception");
       }
-      run.cancellation.Cancel();
+      run.cancellation.Fail(task_id);
     }
 
     GroupRun& run;
@@ -177,7 +177,7 @@ TaskCoro RunTask(GroupRun& run, TaskId task_id) {
     } else if (result->IsBlocked()) {
       auto awaiter = std::dynamic_pointer_cast<detail::CoroAwaiter>(result->GetAwaiter());
       if (awaiter == nullptr) {
-        run.cancellation.Cancel();
+        run.cancellation.Fail(task_id);
         result = Status::Invalid(
             "ParallelCoroScheduler expects awaiter type detail::CoroAwaiter");
         co_return;
@@ -194,7 +194,7 @@ TaskCoro RunTask(GroupRun& run, TaskId task_id) {
 
     result = detail::InvokeTask(run.task, run.task_ctx, task_id);
     if (!result.ok()) {
-      run.cancellation.Cancel();
+      run.cancellation.Fail(task_id);
       co_return;
     }
     if (auto& status_log = run.task_statuses[task_id]; status_log != nullptr) {
@@ -230,7 +230,7 @@ Result<TaskStatus> RunGroup(GroupRun& run, const std::optional<Continuation>& co
   }  // joins the workers
 
   return detail::FinishTaskGroup(run.results, cont, run.task_ctx, run.task_statuses,
-                                 statuses);
+                                 statuses, run.cancellation.FirstFailure());
 }
 
 }  // namespace

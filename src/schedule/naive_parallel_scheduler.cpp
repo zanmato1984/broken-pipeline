@@ -49,7 +49,7 @@ Result<TaskStatus> RunTask(const Task& task, const TaskContext& task_ctx, TaskId
       auto awaiter =
           std::dynamic_pointer_cast<detail::ConditionalAwaiter>(result->GetAwaiter());
       if (awaiter == nullptr) {
-        cancellation.Cancel();
+        cancellation.Fail(task_id);
         return Status::Invalid(
             "NaiveParallelScheduler expects awaiter type detail::ConditionalAwaiter");
       }
@@ -64,7 +64,7 @@ Result<TaskStatus> RunTask(const Task& task, const TaskContext& task_ctx, TaskId
 
     result = detail::InvokeTask(task, task_ctx, task_id);
     if (!result.ok()) {
-      cancellation.Cancel();
+      cancellation.Fail(task_id);
       return result;
     }
     if (status_log != nullptr) {
@@ -107,15 +107,15 @@ NaiveParallelScheduler::TaskGroupHandle NaiveParallelScheduler::ScheduleTaskGrou
   auto fut = std::async(
       std::launch::async,
       [tasks = std::move(tasks), cont = group.Continuation(), task_ctx,
-       statuses = statuses_shared,
-       task_statuses = std::move(task_statuses)]() mutable -> Result<TaskStatus> {
+       statuses = statuses_shared, task_statuses = std::move(task_statuses),
+       cancellation]() mutable -> Result<TaskStatus> {
         std::vector<Result<TaskStatus>> results;
         results.reserve(tasks.size());
         for (auto& task : tasks) {
           results.push_back(task.get());
         }
         return detail::FinishTaskGroup(results, cont, task_ctx, task_statuses,
-                                       statuses.get());
+                                       statuses.get(), cancellation->FirstFailure());
       });
 
   return TaskGroupHandle{std::move(fut), std::move(statuses_shared)};

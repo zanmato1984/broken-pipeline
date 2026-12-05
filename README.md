@@ -428,7 +428,8 @@ What it provides:
     cancels its group and waits until no thread is running its coroutines.
 
 All four schedulers give a task group the same error semantics:
-- The result is the first error in task-id order; else `TaskStatus::Cancelled()` if any
+- The result is the error of the first task to fail (steps already running when the
+  group is cancelled may fail too, often because of it); else `TaskStatus::Cancelled()` if any
   task instance was cancelled; else the continuation's result (`Finished()` without one).
 - An exception thrown by a task or continuation becomes an error
   (`task '<name>' threw: <what>`).
