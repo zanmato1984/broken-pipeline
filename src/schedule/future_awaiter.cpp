@@ -14,7 +14,6 @@
 
 #include <broken_pipeline/schedule/detail/future_awaiter.h>
 
-#include <cassert>
 #include <cstddef>
 #include <future>
 #include <mutex>
@@ -49,7 +48,6 @@ Result<std::shared_ptr<FutureAwaiter>> FutureAwaiter::MakeFutureAwaiter(
   for (auto& resumer : awaiter->resumers_) {
     auto casted = std::dynamic_pointer_cast<CallbackResumer>(resumer);
     if (casted == nullptr) {
-      assert(false && "FutureAwaiter expects resumer type CallbackResumer");
       return Status::Invalid("FutureAwaiter: unexpected resumer type");
     }
     // Weak: resumers must not keep their awaiter alive (that would be a cycle, leaked

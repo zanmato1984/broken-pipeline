@@ -97,7 +97,6 @@ Result<std::shared_ptr<CoroAwaiter>> CoroAwaiter::MakeCoroAwaiter(
   for (auto& resumer : awaiter->resumers_) {
     auto casted = std::dynamic_pointer_cast<CoroResumer>(resumer);
     if (casted == nullptr) {
-      assert(false && "CoroAwaiter expects resumer type CoroResumer");
       return Status::Invalid("CoroAwaiter: unexpected resumer type");
     }
     // Weak: resumers must not keep their awaiter alive (that would be a cycle, leaked

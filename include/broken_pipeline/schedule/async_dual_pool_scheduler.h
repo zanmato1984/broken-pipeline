@@ -19,8 +19,8 @@
 /// @brief Folly-based dual-pool scheduler for Broken Pipeline task groups.
 ///
 /// This scheduler binds to Folly executors, routes CPU-bound work to a CPU pool,
-/// IO-bound work to an IO pool, and integrates with `detail::CallbackResumer`/`detail::FutureAwaiter`
-/// for blocked tasks.
+/// IO-bound work to an IO pool, and integrates with
+/// `detail::CallbackResumer`/`detail::FutureAwaiter` for blocked tasks.
 
 #include "detail/callback_resumer.h"
 #include "detail/future_awaiter.h"
@@ -59,7 +59,8 @@ namespace bp::schedule {
 class AsyncDualPoolScheduler {
  public:
   /// @brief Construct and own CPU/IO thread pools.
-  explicit AsyncDualPoolScheduler(std::size_t cpu_threads = 1, std::size_t io_threads = 1);
+  explicit AsyncDualPoolScheduler(std::size_t cpu_threads = 1,
+                                  std::size_t io_threads = 1);
 
   /// @brief Bind to externally managed Folly executors.
   AsyncDualPoolScheduler(folly::Executor* cpu_executor, folly::Executor* io_executor);
@@ -69,8 +70,9 @@ class AsyncDualPoolScheduler {
   AsyncDualPoolScheduler(const AsyncDualPoolScheduler&) = delete;
   AsyncDualPoolScheduler& operator=(const AsyncDualPoolScheduler&) = delete;
   /// Moving is safe while task groups run: they hold the executors, not the scheduler.
-  /// Destroying a scheduler that owns its pools joins them, so do it only after every
-  /// task group it scheduled has finished.
+  /// A moved-from scheduler must not schedule anything. Destroying a scheduler that owns
+  /// its pools joins them, so do it only after every task group it scheduled has
+  /// finished.
   AsyncDualPoolScheduler(AsyncDualPoolScheduler&&) noexcept;
   AsyncDualPoolScheduler& operator=(AsyncDualPoolScheduler&&) noexcept;
 
@@ -96,7 +98,8 @@ class AsyncDualPoolScheduler {
   Result<TaskStatus> WaitTaskGroup(TaskGroupHandle& handle) const;
 
   /// @brief Convenience helper to schedule a TaskGroup and wait for completion.
-  Result<TaskStatus> ScheduleAndWait(const TaskGroup& group, const void* context = nullptr,
+  Result<TaskStatus> ScheduleAndWait(const TaskGroup& group,
+                                     const void* context = nullptr,
                                      std::vector<TaskStatus>* statuses = nullptr);
 
  private:

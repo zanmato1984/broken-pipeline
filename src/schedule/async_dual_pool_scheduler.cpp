@@ -60,12 +60,27 @@ struct AsyncDualPoolScheduler::TaskState {
 };
 
 AsyncDualPoolScheduler::~AsyncDualPoolScheduler() = default;
-AsyncDualPoolScheduler::AsyncDualPoolScheduler(AsyncDualPoolScheduler&&) noexcept =
-    default;
-AsyncDualPoolScheduler& AsyncDualPoolScheduler::operator=(
-    AsyncDualPoolScheduler&&) noexcept = default;
+// A moved-from scheduler holds no executors (rather than pointers to executors that it
+// no longer owns).
+AsyncDualPoolScheduler::AsyncDualPoolScheduler(AsyncDualPoolScheduler&& other) noexcept
+    : owned_cpu_executor_(std::move(other.owned_cpu_executor_)),
+      owned_io_executor_(std::move(other.owned_io_executor_)),
+      cpu_executor_(std::exchange(other.cpu_executor_, nullptr)),
+      io_executor_(std::exchange(other.io_executor_, nullptr)) {}
 
-AsyncDualPoolScheduler::AsyncDualPoolScheduler(std::size_t cpu_threads, std::size_t io_threads)
+AsyncDualPoolScheduler& AsyncDualPoolScheduler::operator=(
+    AsyncDualPoolScheduler&& other) noexcept {
+  if (this != &other) {
+    owned_cpu_executor_ = std::move(other.owned_cpu_executor_);
+    owned_io_executor_ = std::move(other.owned_io_executor_);
+    cpu_executor_ = std::exchange(other.cpu_executor_, nullptr);
+    io_executor_ = std::exchange(other.io_executor_, nullptr);
+  }
+  return *this;
+}
+
+AsyncDualPoolScheduler::AsyncDualPoolScheduler(std::size_t cpu_threads,
+                                               std::size_t io_threads)
     : owned_cpu_executor_(std::make_unique<folly::CPUThreadPoolExecutor>(cpu_threads)),
       owned_io_executor_(std::make_unique<folly::IOThreadPoolExecutor>(io_threads)),
       cpu_executor_(owned_cpu_executor_.get()),
@@ -73,8 +88,7 @@ AsyncDualPoolScheduler::AsyncDualPoolScheduler(std::size_t cpu_threads, std::siz
 
 AsyncDualPoolScheduler::AsyncDualPoolScheduler(folly::Executor* cpu_executor,
                                                folly::Executor* io_executor)
-    : cpu_executor_(cpu_executor),
-      io_executor_(io_executor) {}
+    : cpu_executor_(cpu_executor), io_executor_(io_executor) {}
 
 TaskContext AsyncDualPoolScheduler::MakeTaskContext(const void* context) const {
   TaskContext task_ctx;
@@ -82,11 +96,10 @@ TaskContext AsyncDualPoolScheduler::MakeTaskContext(const void* context) const {
   task_ctx.resumer_factory = []() -> Result<std::shared_ptr<Resumer>> {
     return std::make_shared<detail::CallbackResumer>();
   };
-  task_ctx.awaiter_factory =
-      [](std::vector<std::shared_ptr<Resumer>> resumers) -> Result<std::shared_ptr<Awaiter>> {
-    ARROW_ASSIGN_OR_RAISE(auto awaiter,
-                          detail::FutureAwaiter::MakeFutureAwaiter(/*num_readies=*/1,
-                                                                   std::move(resumers)));
+  task_ctx.awaiter_factory = [](std::vector<std::shared_ptr<Resumer>> resumers)
+      -> Result<std::shared_ptr<Awaiter>> {
+    ARROW_ASSIGN_OR_RAISE(auto awaiter, detail::FutureAwaiter::MakeFutureAwaiter(
+                                            /*num_readies=*/1, std::move(resumers)));
     return std::static_pointer_cast<Awaiter>(std::move(awaiter));
   };
   return task_ctx;
@@ -142,8 +155,9 @@ AsyncDualPoolScheduler::TaskFuture AsyncDualPoolScheduler::MakeTaskFuture(
 AsyncDualPoolScheduler::TaskGroupHandle AsyncDualPoolScheduler::ScheduleTaskGroup(
     const TaskGroup& group, TaskContext task_ctx, std::vector<TaskStatus>* statuses) {
   auto statuses_shared =
-      statuses != nullptr ? std::shared_ptr<std::vector<TaskStatus>>(statuses, [](auto*) {})
-                          : std::make_shared<std::vector<TaskStatus>>();
+      statuses != nullptr
+          ? std::shared_ptr<std::vector<TaskStatus>>(statuses, [](auto*) {})
+          : std::make_shared<std::vector<TaskStatus>>();
 
   const auto num_tasks = group.NumTasks();
   auto cancellation = std::make_shared<detail::GroupCancellation>(num_tasks);
@@ -194,9 +208,8 @@ Result<TaskStatus> AsyncDualPoolScheduler::WaitTaskGroup(TaskGroupHandle& handle
   }
 }
 
-Result<TaskStatus> AsyncDualPoolScheduler::ScheduleAndWait(const TaskGroup& group,
-                                                           const void* context,
-                                                           std::vector<TaskStatus>* statuses) {
+Result<TaskStatus> AsyncDualPoolScheduler::ScheduleAndWait(
+    const TaskGroup& group, const void* context, std::vector<TaskStatus>* statuses) {
   auto task_ctx = MakeTaskContext(context);
   auto handle = ScheduleTaskGroup(group, std::move(task_ctx), statuses);
   return WaitTaskGroup(handle);

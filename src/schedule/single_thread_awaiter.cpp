@@ -36,7 +36,6 @@ Result<std::shared_ptr<SingleThreadAwaiter>> SingleThreadAwaiter::MakeSingleThre
   for (auto& resumer : awaiter->resumers_) {
     auto casted = std::dynamic_pointer_cast<SingleThreadResumer>(resumer);
     if (casted == nullptr) {
-      assert(false && "SingleThreadAwaiter expects resumer type SingleThreadResumer");
       return Status::Invalid("SingleThreadAwaiter: unexpected resumer type");
     }
     // Weak: resumers must not keep their awaiter alive (that would be a cycle, leaked

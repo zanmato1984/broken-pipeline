@@ -23,33 +23,33 @@
 #include <optional>
 
 #ifndef EXAMPLE_PIPELINE_NAME
-#define EXAMPLE_PIPELINE_NAME "arrow-example"
+#  define EXAMPLE_PIPELINE_NAME "arrow-example"
 #endif
 
 namespace example {
 
 using bp::schedule::Batch;
+using bp::schedule::NaiveParallelScheduler;
 using bp::schedule::OpOutput;
 using bp::schedule::OpResult;
-using bp::schedule::PipeOp;
 using bp::schedule::Pipeline;
 using bp::schedule::PipelineChannel;
 using bp::schedule::PipelineDrain;
 using bp::schedule::PipelinePipe;
 using bp::schedule::PipelineSink;
 using bp::schedule::PipelineSource;
+using bp::schedule::PipeOp;
 using bp::schedule::SinkOp;
 using bp::schedule::SourceOp;
 using bp::schedule::Status;
 using bp::schedule::TaskContext;
 using bp::schedule::TaskGroup;
 using bp::schedule::ThreadId;
-using bp::schedule::NaiveParallelScheduler;
 using Traits = bp::schedule::Traits;
 using PipelineExec = bp::PipelineExec<Traits>;
 
-bp::schedule::Result<Batch> MakeSingleRowBatch(const std::shared_ptr<arrow::Schema>& schema,
-                                               int32_t value) {
+bp::schedule::Result<Batch> MakeSingleRowBatch(
+    const std::shared_ptr<arrow::Schema>& schema, int32_t value) {
   arrow::Int32Builder builder;
   auto status = builder.Append(value);
   if (!status.ok()) {

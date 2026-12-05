@@ -260,7 +260,8 @@ void detail::SequentialCoroHandle::Initialize() {
   }
 }
 
-Result<TaskStatus> detail::SequentialCoroEngine::WaitFor(detail::SequentialCoroHandle* target) {
+Result<TaskStatus> detail::SequentialCoroEngine::WaitFor(
+    detail::SequentialCoroHandle* target) {
   {
     std::unique_lock<std::mutex> lock(mutex_);
     EnsureEnqueuedLocked();
@@ -400,13 +401,11 @@ void detail::SequentialCoroEngine::Unregister(detail::SequentialCoroHandle* hand
     return;
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  handles_.erase(std::remove(handles_.begin(), handles_.end(), handle),
-                 handles_.end());
-  ready_.erase(std::remove_if(ready_.begin(), ready_.end(),
-                              [&](const QueueEntry& entry) {
-                                return entry.owner == handle;
-                              }),
-               ready_.end());
+  handles_.erase(std::remove(handles_.begin(), handles_.end(), handle), handles_.end());
+  ready_.erase(
+      std::remove_if(ready_.begin(), ready_.end(),
+                     [&](const QueueEntry& entry) { return entry.owner == handle; }),
+      ready_.end());
 }
 
 TaskContext SequentialCoroScheduler::MakeTaskContext(const void* context) const {
@@ -415,8 +414,8 @@ TaskContext SequentialCoroScheduler::MakeTaskContext(const void* context) const 
   task_ctx.resumer_factory = []() -> Result<std::shared_ptr<Resumer>> {
     return std::make_shared<detail::SingleThreadResumer>();
   };
-  task_ctx.awaiter_factory =
-      [](std::vector<std::shared_ptr<Resumer>> resumers) -> Result<std::shared_ptr<Awaiter>> {
+  task_ctx.awaiter_factory = [](std::vector<std::shared_ptr<Resumer>> resumers)
+      -> Result<std::shared_ptr<Awaiter>> {
     ARROW_ASSIGN_OR_RAISE(auto awaiter,
                           detail::SingleThreadAwaiter::MakeSingleThreadAwaiter(
                               /*num_readies=*/1, std::move(resumers)));
@@ -426,10 +425,12 @@ TaskContext SequentialCoroScheduler::MakeTaskContext(const void* context) const 
 }
 
 SequentialCoroScheduler::TaskGroupHandle SequentialCoroScheduler::ScheduleTaskGroup(
-    const TaskGroup& group, TaskContext task_ctx, std::vector<TaskStatus>* statuses) const {
+    const TaskGroup& group, TaskContext task_ctx,
+    std::vector<TaskStatus>* statuses) const {
   auto statuses_shared =
-      statuses != nullptr ? std::shared_ptr<std::vector<TaskStatus>>(statuses, [](auto*) {})
-                          : std::make_shared<std::vector<TaskStatus>>();
+      statuses != nullptr
+          ? std::shared_ptr<std::vector<TaskStatus>>(statuses, [](auto*) {})
+          : std::make_shared<std::vector<TaskStatus>>();
 
   // Statuses are recorded only on request: a long-running group would otherwise keep
   // every step's status (and awaiter) until it finishes.
@@ -447,9 +448,8 @@ Result<TaskStatus> SequentialCoroScheduler::WaitTaskGroup(TaskGroupHandle& handl
   return handle.handle->Wait();
 }
 
-Result<TaskStatus> SequentialCoroScheduler::ScheduleAndWait(const TaskGroup& group,
-                                                            const void* context,
-                                                            std::vector<TaskStatus>* statuses) {
+Result<TaskStatus> SequentialCoroScheduler::ScheduleAndWait(
+    const TaskGroup& group, const void* context, std::vector<TaskStatus>* statuses) {
   auto task_ctx = MakeTaskContext(context);
   auto handle = ScheduleTaskGroup(group, std::move(task_ctx), statuses);
   return WaitTaskGroup(handle);

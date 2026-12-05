@@ -21,8 +21,8 @@
 /// `FutureAwaiter` aggregates one or more `CallbackResumer` instances and exposes a
 /// `folly::SemiFuture` that completes when enough resumers have been resumed.
 
-#include "callback_resumer.h"
 #include "../traits.h"
+#include "callback_resumer.h"
 
 #include <cstddef>
 #include <memory>

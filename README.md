@@ -22,6 +22,8 @@ This repository contains:
 - Scheduler, thread pool, or async runtime implementation
 - Concrete operators
 - A ready-to-run engine loop that orchestrates task groups
+- Early termination: a pipe or sink cannot end the stream for its upstream (as a
+  `LIMIT` would); `FINISHED` from a pipe or sink is a protocol violation
 
 Note: the core library stays scheduler-agnostic, but the optional
 `broken_pipeline::schedule` runtime (documented below) provides ready-to-use
@@ -309,6 +311,17 @@ Multiple channels in one pipelinexe:
 - A single pipeline stage can have multiple channels feeding the same sink. This is useful
   for union-all-like fan-in operators where either child can produce output into the same
   downstream sink.
+- Operators keep their state per lane (`ThreadId`), not per channel, so a lane's channels
+  interleave their calls into the shared sink: while the sink has one channel blocked,
+  another may bring it a batch on the same lane. A sink applying per-lane backpressure
+  blocks that channel too (returning the same resumer is fine: a blocked task waits on
+  each resumer once).
+- Channels may also share pipes (fan-in into one operator, for example a probe fed by
+  both inputs of a union); channels that share a pipe must share every pipe after it.
+  The runtimes keep each lane's calls into a shared pipe well-formed: a channel does not
+  feed the pipe while another has output pending in it (after `SOURCE_PIPE_HAS_MORE`,
+  `BLOCKED`, `PIPE_YIELD` or `PIPE_YIELD_BACK`), and the pipe is drained once per lane,
+  after all of its inputs are exhausted.
 
 Compilation:
 - `bp::Compile(pipeline, dop)` in `include/broken_pipeline/pipeline_exec.h` produces
@@ -323,9 +336,9 @@ Compilation:
   comes after every pipelinexe with a channel that runs the pipe producing it. When several
   channels share that pipe, the implicit source is read only after all of them are done.
 - `bp::Compile` rejects pipelines it cannot run, throwing `std::invalid_argument` with the
-  pipeline's name: a dop of 0, a source that feeds more than one channel (each channel
-  needs its own source), and a pipe that appears twice on one path (it would feed its own
-  implicit source).
+  pipeline's name: a dop of 0; a null sink, source or pipe; a source that feeds more than
+  one channel (each channel needs its own source); a pipe that appears twice in one
+  channel; and channels that share a pipe but continue differently after it.
 
 Lifetime:
 - Pipeline stores raw pointers. Operator instances must outlive the compiled plan and any
@@ -389,8 +402,11 @@ PipelineExec only provides building blocks. A host scheduler/executor is respons
 
 `broken_pipeline::schedule` is an optional compiled library that specializes Broken
 Pipeline with Apache Arrow and provides schedulers that host projects can use directly.
-It is designed for applications that want a production-ready scheduler without building
-their own Traits binding or resumer/awaiter primitives.
+It is for applications that want ready-made schedulers without building their own
+Traits binding or resumer/awaiter primitives. `AsyncDualPoolScheduler` runs on shared,
+long-lived pools. `NaiveParallelScheduler` and `ParallelCoroScheduler` start threads per
+task group, and `SequentialCoroScheduler` runs everything on waiting threads; those three
+suit tests, debugging and small workloads.
 
 What it provides:
 - Arrow binding (`bp::schedule::Traits`, `bp::schedule::Batch`, `bp::schedule::Status`,
@@ -485,8 +501,9 @@ cmake --build --preset tests
 ctest --preset tests
 ```
 
-CI (`.github/workflows/ci.yml`) runs the core tests with GCC, with Clang under
-AddressSanitizer and UndefinedBehaviorSanitizer, and with Clang under ThreadSanitizer;
+CI (`.github/workflows/ci.yml`) checks formatting with clang-format 17; runs the core
+tests with GCC, with Clang under AddressSanitizer and UndefinedBehaviorSanitizer, and
+with Clang under ThreadSanitizer (the Clang builds with `-Werror`);
 builds `tests/install-consumer` against the installed package; and runs the full suite
 and the system-Arrow example in the conda environment.
 

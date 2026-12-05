@@ -27,11 +27,11 @@ TaskContext NaiveParallelScheduler::MakeTaskContext(const void* context) const {
   task_ctx.resumer_factory = []() -> Result<std::shared_ptr<Resumer>> {
     return std::make_shared<detail::CallbackResumer>();
   };
-  task_ctx.awaiter_factory =
-      [](std::vector<std::shared_ptr<Resumer>> resumers) -> Result<std::shared_ptr<Awaiter>> {
+  task_ctx.awaiter_factory = [](std::vector<std::shared_ptr<Resumer>> resumers)
+      -> Result<std::shared_ptr<Awaiter>> {
     ARROW_ASSIGN_OR_RAISE(auto awaiter,
-                          detail::ConditionalAwaiter::MakeConditionalAwaiter(/*num_readies=*/1,
-                                                                             std::move(resumers)));
+                          detail::ConditionalAwaiter::MakeConditionalAwaiter(
+                              /*num_readies=*/1, std::move(resumers)));
     return std::static_pointer_cast<Awaiter>(std::move(awaiter));
   };
   return task_ctx;
@@ -79,10 +79,12 @@ Result<TaskStatus> RunTask(const Task& task, const TaskContext& task_ctx, TaskId
 }  // namespace
 
 NaiveParallelScheduler::TaskGroupHandle NaiveParallelScheduler::ScheduleTaskGroup(
-    const TaskGroup& group, TaskContext task_ctx, std::vector<TaskStatus>* statuses) const {
+    const TaskGroup& group, TaskContext task_ctx,
+    std::vector<TaskStatus>* statuses) const {
   auto statuses_shared =
-      statuses != nullptr ? std::shared_ptr<std::vector<TaskStatus>>(statuses, [](auto*) {})
-                          : std::make_shared<std::vector<TaskStatus>>();
+      statuses != nullptr
+          ? std::shared_ptr<std::vector<TaskStatus>>(statuses, [](auto*) {})
+          : std::make_shared<std::vector<TaskStatus>>();
 
   const auto num_tasks = group.NumTasks();
   auto cancellation = std::make_shared<detail::GroupCancellation>(num_tasks);
@@ -123,9 +125,9 @@ Result<TaskStatus> NaiveParallelScheduler::WaitTaskGroup(TaskGroupHandle& handle
   return handle.future.get();
 }
 
-Result<TaskStatus> NaiveParallelScheduler::ScheduleAndWait(const TaskGroup& group,
-                                                           const void* context,
-                                                           std::vector<TaskStatus>* statuses) const {
+Result<TaskStatus> NaiveParallelScheduler::ScheduleAndWait(
+    const TaskGroup& group, const void* context,
+    std::vector<TaskStatus>* statuses) const {
   auto task_ctx = MakeTaskContext(context);
   auto handle = ScheduleTaskGroup(group, std::move(task_ctx), statuses);
   return WaitTaskGroup(handle);

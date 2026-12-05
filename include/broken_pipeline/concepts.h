@@ -21,7 +21,8 @@
 
 namespace bp {
 
-/// @brief Concept defining the required "Traits" surface (PipelineBreaker) for Broken Pipeline.
+/// @brief Concept defining the required "Traits" surface (PipelineBreaker) for Broken
+/// Pipeline.
 ///
 /// You provide a `Traits` type to parametrize Broken Pipeline over:
 /// - The batch type (`Batch`)

@@ -19,7 +19,9 @@
 #include <broken_pipeline/schedule/parallel_coro_scheduler.h>
 #include <broken_pipeline/schedule/sequential_coro_scheduler.h>
 
+#include <arrow/record_batch.h>
 #include <arrow/testing/gtest_util.h>
+#include <arrow/type.h>
 
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/executors/IOThreadPoolExecutor.h>
@@ -33,10 +35,12 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace bp::schedule::test {
@@ -685,6 +689,123 @@ TEST(SequentialCoroSchedulerTest, DroppingAHandleWhileTheEngineRunsIsSafe) {
   stop_driver = true;
   ASSERT_EQ(driving.wait_for(std::chrono::seconds(20)), std::future_status::ready);
   ASSERT_OK(driving.get());
+}
+
+// --- A compiled pipeline on every scheduler ----------------------------------------
+
+/// A batch whose only content is its row count.
+Batch Rows(int64_t num_rows) {
+  return arrow::RecordBatch::Make(arrow::schema({}), num_rows, arrow::ArrayVector{});
+}
+
+/// Emits batches of 1..n rows on every lane.
+class CountingSource final : public SourceOp {
+ public:
+  CountingSource(std::size_t dop, int64_t n) : next_(dop, 0), n_(n) {}
+  PipelineSource Source() override {
+    return [this](const TaskContext&, ThreadId lane) -> OpResult {
+      if (next_[lane] < n_) {
+        return OpOutput::SourcePipeHasMore(Rows(++next_[lane]));
+      }
+      return OpOutput::Finished();
+    };
+  }
+
+ private:
+  std::vector<int64_t> next_;
+  int64_t n_;
+};
+
+/// Shared by both channels: emits every input twice (the second time when re-entered);
+/// its drain emits one row per input. Fails on any call that breaks its contract.
+class TwiceAndCountPipe final : public PipeOp {
+ public:
+  explicit TwiceAndCountPipe(std::size_t dop) : lanes_(dop) {}
+  PipelinePipe Pipe() override {
+    return [this](const TaskContext&, ThreadId lane_id,
+                  std::optional<Batch> input) -> OpResult {
+      auto& lane = lanes_[lane_id];
+      if (input.has_value()) {
+        if (lane.pending != nullptr || lane.drained) {
+          return Status::Invalid("pipe input while output pending or after drain");
+        }
+        ++lane.inputs;
+        lane.pending = *input;
+        return OpOutput::SourcePipeHasMore(std::move(*input));
+      }
+      if (lane.pending != nullptr) {
+        return OpOutput::PipeEven(std::exchange(lane.pending, nullptr));
+      }
+      return OpOutput::PipeSinkNeedsMore();
+    };
+  }
+  PipelineDrain Drain() override {
+    return [this](const TaskContext&, ThreadId lane_id) -> OpResult {
+      auto& lane = lanes_[lane_id];
+      if (std::exchange(lane.drained, true)) {
+        return Status::Invalid("pipe drained twice");
+      }
+      return OpOutput::Finished(Rows(lane.inputs));
+    };
+  }
+
+ private:
+  struct Lane {
+    Batch pending;
+    int64_t inputs = 0;
+    bool drained = false;
+  };
+  std::vector<Lane> lanes_;
+};
+
+/// Sums rows; applies backpressure on every 7th batch of a lane, released shortly after
+/// by another thread.
+class BackpressureSumSink final : public SinkOp {
+ public:
+  explicit BackpressureSumSink(std::size_t dop) : counts_(dop, 0) {}
+  PipelineSink Sink() override {
+    return [this](const TaskContext& task_ctx, ThreadId lane,
+                  std::optional<Batch> input) -> OpResult {
+      if (!input.has_value()) {
+        return OpOutput::PipeSinkNeedsMore();
+      }
+      rows += (*input)->num_rows();
+      if (++counts_[lane] % 7 == 0) {
+        ARROW_ASSIGN_OR_RAISE(auto resumer, task_ctx.resumer_factory());
+        std::thread([resumer] {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          resumer->Resume();
+        }).detach();
+        return OpOutput::Blocked(std::move(resumer));
+      }
+      return OpOutput::PipeSinkNeedsMore();
+    };
+  }
+
+  std::atomic<int64_t> rows = 0;
+
+ private:
+  std::vector<int64_t> counts_;
+};
+
+// Several lanes, two channels fanning into one pipe, backpressure, and a drain.
+TYPED_TEST(ScheduleTest, CompiledPipelineWithASharedPipeRunsOnEveryLane) {
+  constexpr std::size_t kDop = 4;
+  constexpr int64_t kN = 50;
+  CountingSource left(kDop, kN), right(kDop, kN);
+  TwiceAndCountPipe pipe(kDop);
+  BackpressureSumSink sink(kDop);
+  Pipeline pipeline("E2E", {{&left, {&pipe}}, {&right, {&pipe}}}, &sink);
+  auto exec = Compile(pipeline, kDop);
+  ASSERT_EQ(exec.Pipelinexes().size(), 1u);
+
+  auto result =
+      this->ScheduleTask(exec.Pipelinexes()[0].PipeExec().TaskGroup().Task(), kDop);
+  ASSERT_OK(result);
+  ASSERT_TRUE(result->IsFinished()) << result->ToString();
+  // Per lane: every row twice from each channel, plus one drained row per input.
+  constexpr int64_t kPerLane = 2 * 2 * (kN * (kN + 1) / 2) + 2 * kN;
+  EXPECT_EQ(sink.rows.load(), static_cast<int64_t>(kDop) * kPerLane);
 }
 
 }  // namespace bp::schedule::test

@@ -14,8 +14,6 @@
 
 #include <broken_pipeline/schedule/detail/conditional_awaiter.h>
 
-#include <cassert>
-
 namespace bp::schedule::detail {
 
 ConditionalAwaiter::ConditionalAwaiter(std::size_t num_readies,
@@ -31,12 +29,11 @@ Result<std::shared_ptr<ConditionalAwaiter>> ConditionalAwaiter::MakeConditionalA
     return Status::Invalid("ConditionalAwaiter: num_readies must be > 0");
   }
 
-  auto awaiter =
-      std::shared_ptr<ConditionalAwaiter>(new ConditionalAwaiter(num_readies, std::move(resumers)));
+  auto awaiter = std::shared_ptr<ConditionalAwaiter>(
+      new ConditionalAwaiter(num_readies, std::move(resumers)));
   for (auto& resumer : awaiter->resumers_) {
     auto casted = std::dynamic_pointer_cast<CallbackResumer>(resumer);
     if (casted == nullptr) {
-      assert(false && "ConditionalAwaiter expects resumer type CallbackResumer");
       return Status::Invalid("ConditionalAwaiter: unexpected resumer type");
     }
     // Weak: resumers must not keep their awaiter alive (that would be a cycle, leaked

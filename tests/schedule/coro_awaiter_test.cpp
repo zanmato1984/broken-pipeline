@@ -267,8 +267,8 @@ TEST(CoroAwaiterTest, AnyReentrantWait) {
   }
 
   {
-    ASSERT_OK_AND_ASSIGN(auto awaiter1,
-                         detail::CoroAwaiter::MakeCoroAwaiter(/*num_readies=*/1, resumers));
+    ASSERT_OK_AND_ASSIGN(
+        auto awaiter1, detail::CoroAwaiter::MakeCoroAwaiter(/*num_readies=*/1, resumers));
     resumers[lucky]->Resume();
 
     ReadyQueue queue;
@@ -369,9 +369,8 @@ TEST(CoroAwaiterTest, AllWaitFirst) {
   for (auto& resumer : resumers) {
     resumer = std::make_shared<detail::CoroResumer>();
   }
-  ASSERT_OK_AND_ASSIGN(
-      auto awaiter,
-      detail::CoroAwaiter::MakeCoroAwaiter(/*num_readies=*/num_resumers, resumers));
+  ASSERT_OK_AND_ASSIGN(auto awaiter, detail::CoroAwaiter::MakeCoroAwaiter(
+                                         /*num_readies=*/num_resumers, resumers));
 
   ReadyQueue queue;
   bool finished = false;
@@ -402,9 +401,8 @@ TEST(CoroAwaiterTest, AllResumeFirst) {
     resumer = std::make_shared<detail::CoroResumer>();
     resumer->Resume();
   }
-  ASSERT_OK_AND_ASSIGN(
-      auto awaiter,
-      detail::CoroAwaiter::MakeCoroAwaiter(/*num_readies=*/num_resumers, resumers));
+  ASSERT_OK_AND_ASSIGN(auto awaiter, detail::CoroAwaiter::MakeCoroAwaiter(
+                                         /*num_readies=*/num_resumers, resumers));
 
   ReadyQueue queue;
   bool finished = false;

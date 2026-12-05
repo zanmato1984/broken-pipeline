@@ -110,8 +110,8 @@ void RunUntilDone(ReadyQueue& queue, std::coroutine_handle<> root) {
   }
 }
 
-TaskCoro AwaitOnce(std::shared_ptr<detail::SingleThreadAwaiter> awaiter, ReadyQueue& queue,
-                   bool& finished) {
+TaskCoro AwaitOnce(std::shared_ptr<detail::SingleThreadAwaiter> awaiter,
+                   ReadyQueue& queue, bool& finished) {
   auto schedule = [&queue](std::coroutine_handle<> h) { queue.Enqueue(h); };
   co_await awaiter->Await(std::move(schedule));
   finished = true;
@@ -214,9 +214,8 @@ TEST(SingleThreadAwaiterTest, AllWaitFirst) {
   for (auto& resumer : resumers) {
     resumer = std::make_shared<detail::SingleThreadResumer>();
   }
-  ASSERT_OK_AND_ASSIGN(
-      auto awaiter, detail::SingleThreadAwaiter::MakeSingleThreadAwaiter(
-                        /*num_readies=*/num_resumers, resumers));
+  ASSERT_OK_AND_ASSIGN(auto awaiter, detail::SingleThreadAwaiter::MakeSingleThreadAwaiter(
+                                         /*num_readies=*/num_resumers, resumers));
 
   ReadyQueue queue;
   bool finished = false;
@@ -247,9 +246,8 @@ TEST(SingleThreadAwaiterTest, AllResumeFirst) {
     resumer = std::make_shared<detail::SingleThreadResumer>();
     resumer->Resume();
   }
-  ASSERT_OK_AND_ASSIGN(
-      auto awaiter, detail::SingleThreadAwaiter::MakeSingleThreadAwaiter(
-                        /*num_readies=*/num_resumers, resumers));
+  ASSERT_OK_AND_ASSIGN(auto awaiter, detail::SingleThreadAwaiter::MakeSingleThreadAwaiter(
+                                         /*num_readies=*/num_resumers, resumers));
 
   ReadyQueue queue;
   bool finished = false;

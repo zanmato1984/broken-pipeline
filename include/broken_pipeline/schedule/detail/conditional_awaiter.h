@@ -39,7 +39,7 @@ namespace bp::schedule::detail {
 /// - Counts resume signals until `num_readies` are observed.
 /// - Unblocks any thread waiting in `Wait()`.
 class ConditionalAwaiter final : public Awaiter,
-                                public std::enable_shared_from_this<ConditionalAwaiter> {
+                                 public std::enable_shared_from_this<ConditionalAwaiter> {
  public:
   /// @brief Block the calling thread until `num_readies` resumers have fired.
   void Wait();
@@ -60,7 +60,8 @@ class ConditionalAwaiter final : public Awaiter,
   void Interrupt();
 
  private:
-  ConditionalAwaiter(std::size_t num_readies, std::vector<std::shared_ptr<Resumer>> resumers);
+  ConditionalAwaiter(std::size_t num_readies,
+                     std::vector<std::shared_ptr<Resumer>> resumers);
 
   std::size_t num_readies_;
   std::vector<std::shared_ptr<Resumer>> resumers_;

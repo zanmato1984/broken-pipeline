@@ -48,8 +48,7 @@ class CoroResumer final : public bp::Resumer {
   }
 
   void Resume() override {
-    auto* head =
-        callbacks_.exchange(kResumedSentinel(), std::memory_order_acq_rel);
+    auto* head = callbacks_.exchange(kResumedSentinel(), std::memory_order_acq_rel);
     if (head == kResumedSentinel()) {
       return;
     }
@@ -92,7 +91,7 @@ class CoroResumer final : public bp::Resumer {
     while (head != kResumedSentinel()) {
       node->next = head;
       if (callbacks_.compare_exchange_weak(head, node, std::memory_order_release,
-                                          std::memory_order_acquire)) {
+                                           std::memory_order_acquire)) {
         return;
       }
     }
@@ -110,9 +109,7 @@ class CoroResumer final : public bp::Resumer {
     CallbackNode* next;
   };
 
-  static CallbackNode* kResumedSentinel() {
-    return reinterpret_cast<CallbackNode*>(1);
-  }
+  static CallbackNode* kResumedSentinel() { return reinterpret_cast<CallbackNode*>(1); }
 
   std::atomic<CallbackNode*> callbacks_{nullptr};
 };

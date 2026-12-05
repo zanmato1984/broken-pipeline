@@ -70,8 +70,6 @@ class CountSource final : public bp::SourceOp<Traits> {
       return OpOutput::SourcePipeHasMore(next_++);
     };
   }
-  std::vector<bp::TaskGroup<Traits>> Frontend() override { return {}; }
-  std::optional<bp::TaskGroup<Traits>> Backend() override { return std::nullopt; }
 
  private:
   long next_ = 1;
@@ -88,9 +86,6 @@ class SumSink final : public bp::SinkOp<Traits> {
       return OpOutput::PipeSinkNeedsMore();
     };
   }
-  std::vector<bp::TaskGroup<Traits>> Frontend() override { return {}; }
-  std::optional<bp::TaskGroup<Traits>> Backend() override { return std::nullopt; }
-  std::unique_ptr<bp::SourceOp<Traits>> ImplicitSource() override { return nullptr; }
 
   long sum = 0;
 };

@@ -33,8 +33,9 @@
 namespace bp::schedule::detail {
 
 /// @brief Awaiter that schedules continuation on a single-threaded coroutine engine.
-class SingleThreadAwaiter final : public Awaiter,
-                                  public std::enable_shared_from_this<SingleThreadAwaiter> {
+class SingleThreadAwaiter final
+    : public Awaiter,
+      public std::enable_shared_from_this<SingleThreadAwaiter> {
  public:
   using ScheduleFn = std::function<void(std::coroutine_handle<>)>;
 
