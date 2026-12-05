@@ -725,6 +725,135 @@ TYPED_TEST(PipeExecTest, TwoSourceOneNotReady) {
   EXPECT_EQ(traces[2], (Trace{"Source1", "Source", std::nullopt, "FINISHED"}));
 }
 
+TYPED_TEST(PipeExecTest, YieldedChannelResumesBeforeAnEarlierReadyChannel) {
+  std::vector<Trace> traces;
+
+  ScriptedSource earlier("Earlier",
+                         {{BlockedStep(), OutputStep(OpOutput::SourcePipeHasMore(B(2))),
+                           OutputStep(OpOutput::Finished())}},
+                         &traces);
+  ScriptedSource later(
+      "Later",
+      {{OutputStep(OpOutput::SourcePipeHasMore(B(1))), OutputStep(OpOutput::Finished())}},
+      &traces);
+  ScriptedPipe pipe(
+      "Pipe",
+      {{OutputStep(OpOutput::PipeYield(), std::optional<std::optional<Batch>>(B(1))),
+        OutputStep(OpOutput::PipeYieldBack(),
+                   std::optional<std::optional<Batch>>(std::nullopt)),
+        OutputStep(OpOutput::PipeEven(B(1)),
+                   std::optional<std::optional<Batch>>(std::nullopt))}},
+      {}, &traces);
+  ScriptedSink sink("Sink",
+                    {{OutputStep(OpOutput::PipeSinkNeedsMore(),
+                                 std::optional<std::optional<Batch>>(B(2))),
+                      OutputStep(OpOutput::PipeSinkNeedsMore(),
+                                 std::optional<std::optional<Batch>>(B(1)))}},
+                    &traces);
+
+  Pipeline pipeline(
+      "P", {PipelineChannel{&earlier, {}}, PipelineChannel{&later, {&pipe}}}, &sink);
+  auto exec = Compile(pipeline, /*dop=*/1);
+  auto group = TypeParam::MakeTaskGroup(exec, 0);
+
+  // Capture the resumer the blocked source creates so the test can resume it while
+  // the other channel is mid-yield.
+  std::vector<std::shared_ptr<Resumer>> created;
+  TaskContext ctx = this->task_ctx_;
+  ctx.resumer_factory =
+      [&created,
+       base = this->task_ctx_.resumer_factory]() -> Result<std::shared_ptr<Resumer>> {
+    auto resumer_r = base();
+    if (resumer_r.ok()) {
+      created.push_back(*resumer_r);
+    }
+    return resumer_r;
+  };
+
+  auto status_r = group.Task()(ctx, 0);
+  ASSERT_TRUE(status_r.ok());
+  ASSERT_TRUE(status_r->IsYield());
+  ASSERT_EQ(created.size(), 1u);
+  created[0]->Resume();
+
+  // The yield-back step belongs to the yielding channel, even though the earlier
+  // channel is runnable again.
+  status_r = group.Task()(ctx, 0);
+  ASSERT_TRUE(status_r.ok());
+  ASSERT_TRUE(status_r->IsContinue());
+  ASSERT_EQ(traces.size(), 4u);
+  EXPECT_EQ(traces[0], (Trace{"Earlier", "Source", std::nullopt, "BLOCKED"}));
+  EXPECT_EQ(traces[1], (Trace{"Later", "Source", std::nullopt, "SOURCE_PIPE_HAS_MORE"}));
+  EXPECT_EQ(traces[2], (Trace{"Pipe", "Pipe", B(1), "PIPE_YIELD"}));
+  EXPECT_EQ(traces[3], (Trace{"Pipe", "Pipe", std::nullopt, "PIPE_YIELD_BACK"}));
+
+  for (int i = 0; i < 16; ++i) {
+    status_r = group.Task()(ctx, 0);
+    ASSERT_TRUE(status_r.ok());
+    if (status_r->IsFinished()) {
+      break;
+    }
+    ASSERT_TRUE(status_r->IsContinue()) << status_r->ToString();
+  }
+  ASSERT_TRUE(status_r->IsFinished());
+}
+
+namespace {
+
+/// Records the `int` query context visible to every Source() call.
+class ContextRecordingSource final : public SourceOp {
+ public:
+  explicit ContextRecordingSource(std::vector<int>* seen)
+      : SourceOp("ContextRecordingSource"), seen_(seen) {}
+
+  PipelineSource Source() override {
+    return [this](const TaskContext& task_ctx, ThreadId) -> OpResult {
+      seen_->push_back(*task_ctx.ContextAs<int>());
+      if (seen_->size() < 3) {
+        return OpOutput::SourcePipeHasMore(B(static_cast<int>(seen_->size())));
+      }
+      return OpOutput::Finished();
+    };
+  }
+  std::vector<TaskGroup> Frontend() override { return {}; }
+  std::optional<TaskGroup> Backend() override { return std::nullopt; }
+
+ private:
+  std::vector<int>* seen_;
+};
+
+}  // namespace
+
+TYPED_TEST(PipeExecTest, EachCallUsesTheTaskContextItWasGiven) {
+  std::vector<Trace> traces;
+  std::vector<int> seen;
+  ContextRecordingSource source(&seen);
+  ScriptedSink sink("Sink",
+                    {{OutputStep(OpOutput::PipeSinkNeedsMore()),
+                      OutputStep(OpOutput::PipeSinkNeedsMore())}},
+                    &traces);
+  Pipeline pipeline("P", {PipelineChannel{&source, {}}}, &sink);
+  auto exec = Compile(pipeline, /*dop=*/1);
+  auto group = TypeParam::MakeTaskGroup(exec, 0);
+
+  // Every call gets a distinct TaskContext object, as with a scheduler that builds
+  // contexts on the fly. (They are all kept alive so that a runtime holding on to the
+  // first context reads stale-but-valid memory and the assertion below catches it.)
+  std::vector<int> query_contexts = {10, 20, 30, 40};
+  std::vector<std::unique_ptr<TaskContext>> contexts;
+  for (std::size_t call = 0; call < query_contexts.size(); ++call) {
+    contexts.push_back(std::make_unique<TaskContext>(this->task_ctx_));
+    contexts.back()->context = &query_contexts[call];
+    auto status_r = group.Task()(*contexts.back(), 0);
+    ASSERT_TRUE(status_r.ok());
+    if (status_r->IsFinished()) {
+      break;
+    }
+  }
+
+  EXPECT_EQ(seen, (std::vector<int>{10, 20, 30}));
+}
+
 TYPED_TEST(PipeExecTest, OnePass) {
   std::vector<Trace> traces;
 

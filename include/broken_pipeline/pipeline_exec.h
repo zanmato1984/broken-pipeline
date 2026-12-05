@@ -346,7 +346,12 @@ class PipeExec {
       OpResult<Traits> last_op_result(OpOutput<Traits>::PipeSinkNeedsMore());
 
       auto& tl = thread_locals_[thread_id];
-      for (std::size_t channel_id = 0; channel_id < channels_.size(); ++channel_id) {
+      // Resume the channel whose operator yielded: its yield-back step must run on the
+      // lane the scheduler picked for the yield, before any other channel.
+      const std::size_t first_channel =
+          std::exchange(tl.yielded_channel, std::nullopt).value_or(0);
+      for (std::size_t channel_id = first_channel; channel_id < channels_.size();
+           ++channel_id) {
         if (tl.finished[channel_id]) {
           continue;
         }
@@ -382,6 +387,10 @@ class PipeExec {
           all_unfinished_blocked = false;
         }
 
+        if (out.IsPipeYield()) {
+          tl.yielded_channel = channel_id;
+        }
+
         if (!out.IsFinished() && !out.IsBlocked()) {
           break;
         }
@@ -399,11 +408,6 @@ class PipeExec {
         }
         auto awaiter = std::move(awaiter_r).ValueOrDie();
         return Result<Traits, TaskStatus>(TaskStatus::Blocked(std::move(awaiter)));
-      }
-
-      if (!last_op_result.ok()) {
-        cancelled_.store(true);
-        return Result<Traits, TaskStatus>(last_op_result.status());
       }
 
       const auto& out = last_op_result.ValueOrDie();
@@ -424,6 +428,7 @@ class PipeExec {
 
       std::vector<bool> finished;
       std::vector<std::shared_ptr<Resumer>> resumers;
+      std::optional<std::size_t> yielded_channel;
     };
 
     std::vector<Channel> channels_;
@@ -548,6 +553,7 @@ class PipeExecCoro {
             pipes_(channel.pipe_ops.size()),
             sink_(sink_op->Sink()),
             steppers_(dop),
+            task_ctxs_(dop, nullptr),
             cancelled_(cancelled) {
         for (std::size_t i = 0; i < channel.pipe_ops.size(); ++i) {
           pipes_[i] = {channel.pipe_ops[i]->Pipe(), channel.pipe_ops[i]->Drain()};
@@ -563,9 +569,12 @@ class PipeExecCoro {
           return OpResult<Traits>(OpOutput<Traits>::Cancelled());
         }
 
+        // The coroutine reads the context of the *current* call: schedulers may pass a
+        // different TaskContext object on every invocation.
+        task_ctxs_[thread_id] = &task_ctx;
         auto& stepper = steppers_[thread_id];
         if (!stepper) {
-          stepper = Run(&task_ctx, thread_id);
+          stepper = Run(thread_id);
         }
         return stepper.Next();
       }
@@ -573,7 +582,11 @@ class PipeExecCoro {
      private:
       using Stepper = detail::CoroStepper<OpResult<Traits>>;
 
-      Stepper Run(const TaskContext<Traits>* task_ctx, ThreadId thread_id) {
+      const TaskContext<Traits>& Ctx(ThreadId thread_id) const {
+        return *task_ctxs_[thread_id];
+      }
+
+      Stepper Run(ThreadId thread_id) {
         bool source_done = false;
         std::size_t draining = 0;
         std::vector<std::size_t> pipe_stack;
@@ -597,7 +610,7 @@ class PipeExecCoro {
             pipe_stack.pop_back();
             push = PushRequest{push_pipe_id, std::nullopt};
           } else if (!source_done) {
-            auto src_r = source_(*task_ctx, thread_id);
+            auto src_r = source_(Ctx(thread_id), thread_id);
             if (!src_r.ok()) {
               cancelled_.store(true);
               co_yield src_r;
@@ -625,7 +638,7 @@ class PipeExecCoro {
               auto& drain_fn = pipes_[drain_id].second;
               assert(static_cast<bool>(drain_fn));
 
-              auto drain_r = drain_fn(*task_ctx, thread_id);
+              auto drain_r = drain_fn(Ctx(thread_id), thread_id);
               if (!drain_r.ok()) {
                 cancelled_.store(true);
                 co_yield drain_r;
@@ -636,7 +649,7 @@ class PipeExecCoro {
               if (drain_out.IsPipeYield()) {
                 co_yield OpResult<Traits>(OpOutput<Traits>::PipeYield());
 
-                auto back_r = drain_fn(*task_ctx, thread_id);
+                auto back_r = drain_fn(Ctx(thread_id), thread_id);
                 if (!back_r.ok()) {
                   cancelled_.store(true);
                   co_yield back_r;
@@ -684,7 +697,7 @@ class PipeExecCoro {
             auto& pipe_fn = pipes_[i].first;
 
             while (true) {
-              auto pipe_r = pipe_fn(*task_ctx, thread_id, std::move(input));
+              auto pipe_r = pipe_fn(Ctx(thread_id), thread_id, std::move(input));
               if (!pipe_r.ok()) {
                 cancelled_.store(true);
                 co_yield pipe_r;
@@ -695,7 +708,7 @@ class PipeExecCoro {
               if (out.IsPipeYield()) {
                 co_yield OpResult<Traits>(OpOutput<Traits>::PipeYield());
 
-                auto back_r = pipe_fn(*task_ctx, thread_id, std::nullopt);
+                auto back_r = pipe_fn(Ctx(thread_id), thread_id, std::nullopt);
                 if (!back_r.ok()) {
                   cancelled_.store(true);
                   co_yield back_r;
@@ -738,7 +751,7 @@ class PipeExecCoro {
 
           // Sink.
           while (true) {
-            auto sink_r = sink_(*task_ctx, thread_id, std::move(input));
+            auto sink_r = sink_(Ctx(thread_id), thread_id, std::move(input));
             if (!sink_r.ok()) {
               cancelled_.store(true);
               co_yield sink_r;
@@ -766,13 +779,14 @@ class PipeExecCoro {
 
       std::vector<std::size_t> drains_;
       std::vector<Stepper> steppers_;
+      std::vector<const TaskContext<Traits>*> task_ctxs_;
 
       std::atomic_bool& cancelled_;
     };
 
     Exec(const std::vector<typename Pipeline<Traits>::Channel>& channels,
          SinkOp<Traits>* sink_op, std::size_t dop)
-        : steppers_(dop), cancelled_(false) {
+        : steppers_(dop), task_ctxs_(dop, nullptr), cancelled_(false) {
       channels_.reserve(channels.size());
       for (std::size_t i = 0; i < channels.size(); ++i) {
         channels_.emplace_back(channels[i], sink_op, i, dop, cancelled_);
@@ -782,9 +796,10 @@ class PipeExecCoro {
     Result<Traits, TaskStatus> operator()(const TaskContext<Traits>& task_ctx,
                                           TaskId task_id) {
       const ThreadId thread_id = static_cast<ThreadId>(task_id);
+      task_ctxs_[thread_id] = &task_ctx;
       auto& stepper = steppers_[thread_id];
       if (!stepper) {
-        stepper = Run(&task_ctx, thread_id);
+        stepper = Run(thread_id);
       }
       return stepper.Next();
     }
@@ -792,9 +807,14 @@ class PipeExecCoro {
    private:
     using Stepper = detail::CoroStepper<Result<Traits, TaskStatus>>;
 
-    Stepper Run(const TaskContext<Traits>* task_ctx, ThreadId thread_id) {
+    const TaskContext<Traits>& Ctx(ThreadId thread_id) const {
+      return *task_ctxs_[thread_id];
+    }
+
+    Stepper Run(ThreadId thread_id) {
       std::vector<bool> finished(channels_.size(), false);
       std::vector<std::shared_ptr<Resumer>> resumers(channels_.size());
+      std::optional<std::size_t> yielded_channel;
 
       while (true) {
         if (cancelled_.load()) {
@@ -808,7 +828,11 @@ class PipeExecCoro {
         blocked_resumers.reserve(channels_.size());
         std::optional<Result<Traits, TaskStatus>> turn_status;
 
-        for (std::size_t channel_id = 0; channel_id < channels_.size(); ++channel_id) {
+        // Resume the channel whose operator yielded before any other channel.
+        const std::size_t first_channel =
+            std::exchange(yielded_channel, std::nullopt).value_or(0);
+        for (std::size_t channel_id = first_channel; channel_id < channels_.size();
+             ++channel_id) {
           if (finished[channel_id]) {
             continue;
           }
@@ -823,7 +847,7 @@ class PipeExecCoro {
             }
           }
 
-          auto op_r = channels_[channel_id](*task_ctx, thread_id);
+          auto op_r = channels_[channel_id](Ctx(thread_id), thread_id);
           if (!op_r.ok()) {
             cancelled_.store(true);
             turn_status = Result<Traits, TaskStatus>(op_r.status());
@@ -845,6 +869,7 @@ class PipeExecCoro {
           }
 
           if (out.IsPipeYield()) {
+            yielded_channel = channel_id;
             turn_status = Result<Traits, TaskStatus>(TaskStatus::Yield());
             break;
           }
@@ -871,7 +896,7 @@ class PipeExecCoro {
         }
 
         if (all_unfinished_blocked && !blocked_resumers.empty()) {
-          auto awaiter_r = task_ctx->awaiter_factory(std::move(blocked_resumers));
+          auto awaiter_r = Ctx(thread_id).awaiter_factory(std::move(blocked_resumers));
           if (!awaiter_r.ok()) {
             cancelled_.store(true);
             co_yield Result<Traits, TaskStatus>(awaiter_r.status());
@@ -888,6 +913,7 @@ class PipeExecCoro {
 
     std::vector<Channel> channels_;
     std::vector<Stepper> steppers_;
+    std::vector<const TaskContext<Traits>*> task_ctxs_;
 
     std::atomic_bool cancelled_;
   };
