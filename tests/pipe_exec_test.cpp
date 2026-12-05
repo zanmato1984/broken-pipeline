@@ -395,7 +395,7 @@ class ScriptedPipe final : public PipeOp {
     }
   }
 
-  OpResult ExecuteStep(const TaskContext& task_ctx, ThreadId tid, std::string method,
+  OpResult ExecuteStep(const TaskContext& task_ctx, ThreadId /*tid*/, std::string method,
                        Step step, std::optional<Batch> input) {
     if (step.kind == Step::Kind::ERROR) {
       traces_->push_back(

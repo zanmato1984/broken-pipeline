@@ -17,13 +17,17 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <concepts>
 #include <coroutine>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -100,21 +104,50 @@ class Pipelinexe;
 ///   resumers.
 /// - `TaskStatus::Finished()` is returned when all channels are finished.
 /// - After an error, subsequent calls return `TaskStatus::Cancelled()`.
+namespace detail {
+
+/// @brief Reports an operator that broke the `OpOutput` contract.
+///
+/// If the binding defines `static Status Traits::ProtocolError(std::string_view)`, the
+/// violation becomes an ordinary error: the plan is cancelled exactly as for an error
+/// returned by an operator. Otherwise the process aborts with `message`, because
+/// carrying on would silently drop or misroute batches (a plain `assert` would do just
+/// that in release builds).
+template <PipelineBreaker Traits>
+OpResult<Traits> ProtocolViolation(const char* message) {
+  if constexpr (requires(std::string_view msg) {
+                  {
+                    Traits::ProtocolError(msg)
+                  } -> std::convertible_to<typename Traits::Status>;
+                }) {
+    return OpResult<Traits>(typename Traits::Status(Traits::ProtocolError(message)));
+  } else {
+    std::fprintf(stderr, "broken_pipeline: operator protocol violation: %s\n", message);
+    std::abort();
+  }
+}
+
+}  // namespace detail
+
 template <PipelineBreaker Traits>
 class PipeExec {
  public:
+  /// @brief The stage as a task group named after the pipelinexe.
   bp::TaskGroup<Traits> TaskGroup() const {
-    Task<Traits> task(std::string{},
+    Task<Traits> task(name_,
                       [exec = exec_](const TaskContext<Traits>& ctx, TaskId task_id) {
                         return (*exec)(ctx, task_id);
                       });
-    return bp::TaskGroup<Traits>(std::string{}, std::move(task), dop_);
+    return bp::TaskGroup<Traits>(name_, std::move(task), dop_);
   }
 
  private:
-  PipeExec(const std::vector<typename Pipeline<Traits>::Channel>& channels,
+  PipeExec(std::string name,
+           const std::vector<typename Pipeline<Traits>::Channel>& channels,
            SinkOp<Traits>* sink_op, std::size_t dop)
-      : dop_(dop), exec_(std::make_shared<Exec>(channels, sink_op, dop_)) {}
+      : name_(std::move(name)),
+        dop_(dop),
+        exec_(std::make_shared<Exec>(channels, sink_op, dop_)) {}
 
   friend class Pipelinexe<Traits>;
 
@@ -181,8 +214,11 @@ class PipeExec {
               return Pipe(task_ctx, thread_id, 0, std::move(src_out.GetBatch()));
             }
           } else {
-            assert(src_out.IsSourcePipeHasMore());
-            assert(src_out.GetBatch().has_value());
+            if (!src_out.IsSourcePipeHasMore() || !src_out.GetBatch().has_value()) {
+              return Violation(
+                  "a source must return SOURCE_PIPE_HAS_MORE with a batch, FINISHED or "
+                  "BLOCKED");
+            }
             return Pipe(task_ctx, thread_id, 0, std::move(src_out.GetBatch()));
           }
         }
@@ -205,13 +241,15 @@ class PipeExec {
           auto& drain_out = drain_r.ValueOrDie();
 
           if (tl.yield) {
-            assert(drain_out.IsPipeYieldBack());
+            if (!drain_out.IsPipeYieldBack()) {
+              return Violation(
+                  "a drain re-entered after PIPE_YIELD must return PIPE_YIELD_BACK");
+            }
             tl.yield = false;
             return OpResult<Traits>(OpOutput<Traits>::PipeYieldBack());
           }
 
           if (drain_out.IsPipeYield()) {
-            assert(!tl.yield);
             tl.yield = true;
             return OpResult<Traits>(OpOutput<Traits>::PipeYield());
           }
@@ -220,7 +258,12 @@ class PipeExec {
             return drain_r;
           }
 
-          assert(drain_out.IsSourcePipeHasMore() || drain_out.IsFinished());
+          if (!(drain_out.IsSourcePipeHasMore() && drain_out.GetBatch().has_value()) &&
+              !drain_out.IsFinished()) {
+            return Violation(
+                "a drain must return SOURCE_PIPE_HAS_MORE with a batch, FINISHED, "
+                "BLOCKED or PIPE_YIELD");
+          }
           if (drain_out.GetBatch().has_value()) {
             if (drain_out.IsFinished()) {
               ++tl.draining;
@@ -249,14 +292,16 @@ class PipeExec {
           auto& out = pipe_r.ValueOrDie();
 
           if (tl.yield) {
-            assert(out.IsPipeYieldBack());
+            if (!out.IsPipeYieldBack()) {
+              return Violation(
+                  "a pipe re-entered after PIPE_YIELD must return PIPE_YIELD_BACK");
+            }
             tl.pipe_stack.push_back(i);
             tl.yield = false;
             return OpResult<Traits>(OpOutput<Traits>::PipeYieldBack());
           }
 
           if (out.IsPipeYield()) {
-            assert(!tl.yield);
             tl.pipe_stack.push_back(i);
             tl.yield = true;
             return OpResult<Traits>(OpOutput<Traits>::PipeYield());
@@ -267,14 +312,18 @@ class PipeExec {
             return pipe_r;
           }
 
-          assert(out.IsPipeSinkNeedsMore() || out.IsPipeEven() ||
-                 out.IsSourcePipeHasMore());
+          if (!out.IsPipeSinkNeedsMore() &&
+              !((out.IsPipeEven() || out.IsSourcePipeHasMore()) &&
+                out.GetBatch().has_value())) {
+            return Violation(
+                "a pipe must return PIPE_SINK_NEEDS_MORE, PIPE_EVEN or "
+                "SOURCE_PIPE_HAS_MORE with a batch, BLOCKED or PIPE_YIELD");
+          }
 
           if (out.IsPipeEven() || out.IsSourcePipeHasMore()) {
             if (out.IsSourcePipeHasMore()) {
               tl.pipe_stack.push_back(i);
             }
-            assert(out.GetBatch().has_value());
             input = std::move(out.GetBatch());
             continue;
           }
@@ -293,11 +342,18 @@ class PipeExec {
           return sink_r;
         }
         auto& out = sink_r.ValueOrDie();
-        assert(out.IsPipeSinkNeedsMore() || out.IsBlocked());
+        if (!out.IsPipeSinkNeedsMore() && !out.IsBlocked()) {
+          return Violation("a sink must return PIPE_SINK_NEEDS_MORE or BLOCKED");
+        }
         if (out.IsBlocked()) {
           thread_locals_[thread_id].sinking = true;
         }
         return sink_r;
+      }
+
+      OpResult<Traits> Violation(const char* message) {
+        cancelled_.store(true);
+        return detail::ProtocolViolation<Traits>(message);
       }
 
       std::size_t channel_id_;
@@ -437,6 +493,7 @@ class PipeExec {
     std::atomic_bool cancelled_;
   };
 
+  std::string name_;
   std::size_t dop_;
   std::shared_ptr<Exec> exec_;
 };
@@ -458,12 +515,15 @@ class CoroStepper {
     }
     std::suspend_always initial_suspend() noexcept { return {}; }
     std::suspend_always final_suspend() noexcept { return {}; }
+    std::exception_ptr exception;
+
     std::suspend_always yield_value(T value) noexcept {
       current = std::move(value);
       return {};
     }
     void return_void() noexcept {}
-    void unhandled_exception() { std::terminate(); }
+    // Operator exceptions propagate to the caller of Next(), as they do from PipeExec.
+    void unhandled_exception() noexcept { exception = std::current_exception(); }
   };
 
   using handle_type = std::coroutine_handle<promise_type>;
@@ -501,6 +561,9 @@ class CoroStepper {
       std::terminate();
     }
     handle_.resume();
+    if (auto exception = std::exchange(handle_.promise().exception, nullptr)) {
+      std::rethrow_exception(exception);
+    }
     if (!handle_.promise().current.has_value()) {
       std::terminate();
     }
@@ -527,18 +590,22 @@ class CoroStepper {
 template <PipelineBreaker Traits>
 class PipeExecCoro {
  public:
+  /// @brief The stage as a task group named after the pipelinexe.
   bp::TaskGroup<Traits> TaskGroup() const {
-    Task<Traits> task(std::string{},
+    Task<Traits> task(name_,
                       [exec = exec_](const TaskContext<Traits>& ctx, TaskId task_id) {
                         return (*exec)(ctx, task_id);
                       });
-    return bp::TaskGroup<Traits>(std::string{}, std::move(task), dop_);
+    return bp::TaskGroup<Traits>(name_, std::move(task), dop_);
   }
 
  private:
-  PipeExecCoro(const std::vector<typename Pipeline<Traits>::Channel>& channels,
+  PipeExecCoro(std::string name,
+               const std::vector<typename Pipeline<Traits>::Channel>& channels,
                SinkOp<Traits>* sink_op, std::size_t dop)
-      : dop_(dop), exec_(std::make_shared<Exec>(channels, sink_op, dop_)) {}
+      : name_(std::move(name)),
+        dop_(dop),
+        exec_(std::make_shared<Exec>(channels, sink_op, dop_)) {}
 
   friend class Pipelinexe<Traits>;
 
@@ -613,12 +680,12 @@ class PipeExecCoro {
             auto src_r = source_(Ctx(thread_id), thread_id);
             if (!src_r.ok()) {
               cancelled_.store(true);
-              co_yield src_r;
+              co_yield std::move(src_r);
               co_return;
             }
             auto& src_out = src_r.ValueOrDie();
             if (src_out.IsBlocked()) {
-              co_yield src_r;
+              co_yield std::move(src_r);
               continue;
             }
             if (src_out.IsFinished()) {
@@ -627,8 +694,12 @@ class PipeExecCoro {
                 push = PushRequest{0, std::move(src_out.GetBatch())};
               }
             } else {
-              assert(src_out.IsSourcePipeHasMore());
-              assert(src_out.GetBatch().has_value());
+              if (!src_out.IsSourcePipeHasMore() || !src_out.GetBatch().has_value()) {
+                co_yield Violation(
+                    "a source must return SOURCE_PIPE_HAS_MORE with a batch, FINISHED or "
+                    "BLOCKED");
+                co_return;
+              }
               push = PushRequest{0, std::move(src_out.GetBatch())};
             }
           } else {
@@ -641,7 +712,7 @@ class PipeExecCoro {
               auto drain_r = drain_fn(Ctx(thread_id), thread_id);
               if (!drain_r.ok()) {
                 cancelled_.store(true);
-                co_yield drain_r;
+                co_yield std::move(drain_r);
                 co_return;
               }
               auto& drain_out = drain_r.ValueOrDie();
@@ -652,21 +723,31 @@ class PipeExecCoro {
                 auto back_r = drain_fn(Ctx(thread_id), thread_id);
                 if (!back_r.ok()) {
                   cancelled_.store(true);
-                  co_yield back_r;
+                  co_yield std::move(back_r);
                   co_return;
                 }
-                auto& back_out = back_r.ValueOrDie();
-                assert(back_out.IsPipeYieldBack());
+                if (!back_r.ValueOrDie().IsPipeYieldBack()) {
+                  co_yield Violation(
+                      "a drain re-entered after PIPE_YIELD must return PIPE_YIELD_BACK");
+                  co_return;
+                }
                 co_yield OpResult<Traits>(OpOutput<Traits>::PipeYieldBack());
                 continue;
               }
 
               if (drain_out.IsBlocked()) {
-                co_yield drain_r;
+                co_yield std::move(drain_r);
                 continue;
               }
 
-              assert(drain_out.IsSourcePipeHasMore() || drain_out.IsFinished());
+              if (!(drain_out.IsSourcePipeHasMore() &&
+                    drain_out.GetBatch().has_value()) &&
+                  !drain_out.IsFinished()) {
+                co_yield Violation(
+                    "a drain must return SOURCE_PIPE_HAS_MORE with a batch, FINISHED, "
+                    "BLOCKED or PIPE_YIELD");
+                co_return;
+              }
               if (drain_out.GetBatch().has_value()) {
                 if (drain_out.IsFinished()) {
                   ++draining;
@@ -700,7 +781,7 @@ class PipeExecCoro {
               auto pipe_r = pipe_fn(Ctx(thread_id), thread_id, std::move(input));
               if (!pipe_r.ok()) {
                 cancelled_.store(true);
-                co_yield pipe_r;
+                co_yield std::move(pipe_r);
                 co_return;
               }
               auto& out = pipe_r.ValueOrDie();
@@ -711,30 +792,38 @@ class PipeExecCoro {
                 auto back_r = pipe_fn(Ctx(thread_id), thread_id, std::nullopt);
                 if (!back_r.ok()) {
                   cancelled_.store(true);
-                  co_yield back_r;
+                  co_yield std::move(back_r);
                   co_return;
                 }
-                auto& back_out = back_r.ValueOrDie();
-                assert(back_out.IsPipeYieldBack());
+                if (!back_r.ValueOrDie().IsPipeYieldBack()) {
+                  co_yield Violation(
+                      "a pipe re-entered after PIPE_YIELD must return PIPE_YIELD_BACK");
+                  co_return;
+                }
                 co_yield OpResult<Traits>(OpOutput<Traits>::PipeYieldBack());
                 input = std::nullopt;
                 continue;
               }
 
               if (out.IsBlocked()) {
-                co_yield pipe_r;
+                co_yield std::move(pipe_r);
                 input = std::nullopt;
                 continue;
               }
 
-              assert(out.IsPipeSinkNeedsMore() || out.IsPipeEven() ||
-                     out.IsSourcePipeHasMore());
+              if (!out.IsPipeSinkNeedsMore() &&
+                  !((out.IsPipeEven() || out.IsSourcePipeHasMore()) &&
+                    out.GetBatch().has_value())) {
+                co_yield Violation(
+                    "a pipe must return PIPE_SINK_NEEDS_MORE, PIPE_EVEN or "
+                    "SOURCE_PIPE_HAS_MORE with a batch, BLOCKED or PIPE_YIELD");
+                co_return;
+              }
 
               if (out.IsPipeEven() || out.IsSourcePipeHasMore()) {
                 if (out.IsSourcePipeHasMore()) {
                   pipe_stack.push_back(i);
                 }
-                assert(out.GetBatch().has_value());
                 input = std::move(out.GetBatch());
                 break;
               }
@@ -754,21 +843,29 @@ class PipeExecCoro {
             auto sink_r = sink_(Ctx(thread_id), thread_id, std::move(input));
             if (!sink_r.ok()) {
               cancelled_.store(true);
-              co_yield sink_r;
+              co_yield std::move(sink_r);
               co_return;
             }
             auto& out = sink_r.ValueOrDie();
-            assert(out.IsPipeSinkNeedsMore() || out.IsBlocked());
+            if (!out.IsPipeSinkNeedsMore() && !out.IsBlocked()) {
+              co_yield Violation("a sink must return PIPE_SINK_NEEDS_MORE or BLOCKED");
+              co_return;
+            }
             if (out.IsBlocked()) {
-              co_yield sink_r;
+              co_yield std::move(sink_r);
               input = std::nullopt;
               continue;
             }
 
-            co_yield sink_r;
+            co_yield std::move(sink_r);
             break;
           }
         }
+      }
+
+      OpResult<Traits> Violation(const char* message) {
+        cancelled_.store(true);
+        return detail::ProtocolViolation<Traits>(message);
       }
 
       std::size_t channel_id_;
@@ -836,13 +933,13 @@ class PipeExecCoro {
           if (finished[channel_id]) {
             continue;
           }
-          all_finished = false;
 
           if (auto& resumer = resumers[channel_id]; resumer) {
             if (resumer->IsResumed()) {
               resumer.reset();
             } else {
               blocked_resumers.push_back(resumer);
+              all_finished = false;
               continue;
             }
           }
@@ -859,6 +956,8 @@ class PipeExecCoro {
           if (out.IsFinished()) {
             assert(!out.GetBatch().has_value());
             finished[channel_id] = true;
+          } else {
+            all_finished = false;
           }
 
           if (out.IsBlocked()) {
@@ -918,6 +1017,7 @@ class PipeExecCoro {
     std::atomic_bool cancelled_;
   };
 
+  std::string name_;
   std::size_t dop_;
   std::shared_ptr<Exec> exec_;
 };
@@ -972,12 +1072,12 @@ class Pipelinexe {
 
   /// @brief Returns the reference runtime that runs this pipelinexe.
   bp::PipeExec<Traits> PipeExec() const {
-    return bp::PipeExec<Traits>(channels_, sink_op_, dop_);
+    return bp::PipeExec<Traits>(name_, channels_, sink_op_, dop_);
   }
 
   /// @brief Returns the coroutine-based runtime prototype that runs this pipelinexe.
   bp::PipeExecCoro<Traits> PipeExecCoro() const {
-    return bp::PipeExecCoro<Traits>(channels_, sink_op_, dop_);
+    return bp::PipeExecCoro<Traits>(name_, channels_, sink_op_, dop_);
   }
 
  private:
