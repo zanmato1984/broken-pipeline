@@ -1677,6 +1677,8 @@ static_assert(detail::ReportsFirstFailure<NaiveParallelScheduler>);
 static_assert(detail::ReportsFirstFailure<ParallelCoroScheduler>);
 static_assert(detail::ReportsFirstFailure<SequentialCoroScheduler>);
 static_assert(!detail::ReportsFirstFailure<WithoutFailureHooks<NaiveParallelScheduler>>);
+static_assert(detail::KnowsItsWorkerThreads<AsyncDualPoolScheduler>);
+static_assert(!detail::KnowsItsWorkerThreads<NaiveParallelScheduler>);
 
 // Without `OnFirstFailure`, failures are ordered by when the run sees their groups end:
 // the backend that fails is reported, not the `Cancelled()` of the stage that its
@@ -1693,6 +1695,117 @@ TYPED_TEST(ScheduleTest, RunPipelineWithoutFailureHooksOrdersFailuresByWhenGroup
   auto result = RunPipeline(scheduler, exec, holder.scheduler.MakeTaskContext());
   ASSERT_FALSE(result.ok()) << result->ToString();
   EXPECT_EQ(result.status().message(), "fetch failed");
+}
+
+/// A source without rows that counts the calls of its `Frontend()`, which `RunPipeline`
+/// makes once it has started the sink's backend.
+class CountsFrontendCalls final : public SourceOp {
+ public:
+  PipelineSource Source() override {
+    return [](const TaskContext&, ThreadId) -> OpResult { return OpOutput::Finished(); };
+  }
+  std::vector<TaskGroup> Frontend() override {
+    ++frontend_calls;
+    return {};
+  }
+  std::atomic<int> frontend_calls = 0;
+};
+
+// Issue #6, bug 2: a task of an `AsyncDualPoolScheduler` that waits for a group of the
+// same scheduler holds a worker the group may need. Each way to wait is refused there,
+// whether or not it would deadlock, and `RunPipeline` starts nothing; a group waited
+// for in vain can still be waited for elsewhere. The other schedulers give each group
+// threads of its own (or, `SequentialCoro`, drive the engine from the waiting thread),
+// so a task may wait there.
+TYPED_TEST(ScheduleTest, WaitingInATaskForAGroupOfTheSameScheduler) {
+  constexpr bool kRefused = std::is_same_v<TypeParam, AsyncDualPoolSchedulerHolder>;
+  TypeParam holder;
+  auto& scheduler = holder.scheduler;
+  std::atomic<int> inner_runs = 0;
+  TaskGroup inner("Inner",
+                  Task("Inner",
+                       [&inner_runs](const TaskContext&, TaskId) -> Result<TaskStatus> {
+                         ++inner_runs;
+                         return TaskStatus::Finished();
+                       }),
+                  1);
+  SharedLog log;
+  CountsFrontendCalls source;
+  LoggedSum sink(log, /*blocking_backend=*/false);
+  Pipeline pipeline("Nested", {{&source, {}}}, &sink);
+  auto exec = Compile(pipeline, 1);
+
+  using Handle = typename decltype(holder.scheduler)::TaskGroupHandle;
+  std::optional<Handle> handle;
+  Result<TaskStatus> scheduled_and_waited = Status::UnknownError("did not run");
+  Result<TaskStatus> waited = Status::UnknownError("did not run");
+  Result<TaskStatus> ran = Status::UnknownError("did not run");
+  Task outer("Outer", [&](const TaskContext&, TaskId) -> Result<TaskStatus> {
+    scheduled_and_waited = scheduler.ScheduleAndWait(inner);
+    waited = scheduler.WaitTaskGroup(*handle);
+    ran = RunPipeline(scheduler, exec, scheduler.MakeTaskContext());
+    return TaskStatus::Finished();
+  });
+  handle.emplace(scheduler.ScheduleTaskGroup(inner, scheduler.MakeTaskContext()));
+  auto outer_result = std::async(std::launch::async, [&] {
+    return scheduler.ScheduleAndWait(TaskGroup("Outer", std::move(outer), 1));
+  });
+  ASSERT_EQ(outer_result.wait_for(std::chrono::seconds(20)), std::future_status::ready)
+      << "a task waiting for a group of its scheduler hung";
+  ASSERT_OK_AND_ASSIGN(auto outer_status, outer_result.get());
+  EXPECT_TRUE(outer_status.IsFinished()) << outer_status.ToString();
+
+  if constexpr (kRefused) {
+    for (const auto* result : {&scheduled_and_waited, &waited, &ran}) {
+      ASSERT_FALSE(result->ok()) << (*result)->ToString();
+      EXPECT_TRUE(result->status().IsInvalid()) << result->status().ToString();
+    }
+    EXPECT_EQ(source.frontend_calls, 0) << "RunPipeline started the pipeline";
+    ASSERT_OK_AND_ASSIGN(auto status, scheduler.WaitTaskGroup(*handle));
+    EXPECT_TRUE(status.IsFinished()) << status.ToString();
+    EXPECT_EQ(inner_runs, 1);  // `ScheduleAndWait` started nothing
+    EXPECT_FALSE(scheduler.IsWorkerThread());
+  } else {
+    for (const auto* result : {&scheduled_and_waited, &waited, &ran}) {
+      ASSERT_OK(*result);
+      EXPECT_TRUE((*result)->IsFinished()) << (*result)->ToString();
+    }
+    EXPECT_EQ(inner_runs, 2);
+    EXPECT_EQ(source.frontend_calls, 1);
+    EXPECT_EQ(log.Entries().size(), 2u);  // the sink's backend and frontend
+  }
+}
+
+// Issue #6, bug 2, as reported: with a single CPU worker, the waiting task holds the
+// only worker the other group could run on, so the wait deadlocked. It is refused. (If
+// it deadlocks, a second worker lets the test end.)
+TEST(AsyncDualPoolSchedulerTest, AWaitOnTheOnlyWorkerIsRefusedNotADeadlock) {
+  folly::CPUThreadPoolExecutor cpu_executor(1);
+  folly::IOThreadPoolExecutor io_executor(1);
+  AsyncDualPoolScheduler scheduler(&cpu_executor, &io_executor);
+  TaskGroup inner("Inner",
+                  Task("Inner",
+                       [](const TaskContext&, TaskId) -> Result<TaskStatus> {
+                         return TaskStatus::Finished();
+                       }),
+                  1);
+  Task outer("Outer", [&](const TaskContext&, TaskId) -> Result<TaskStatus> {
+    return scheduler.ScheduleAndWait(inner);
+  });
+
+  auto outer_result = std::async(std::launch::async, [&] {
+    return scheduler.ScheduleAndWait(TaskGroup("Outer", std::move(outer), 1));
+  });
+  if (outer_result.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+    cpu_executor.setNumThreads(2);
+    ADD_FAILURE() << "a task waiting for a group of its scheduler deadlocked";
+  }
+  auto result = outer_result.get();
+  ASSERT_FALSE(result.ok()) << result->ToString();
+  EXPECT_TRUE(result.status().IsInvalid()) << result.status().ToString();
+
+  ASSERT_OK_AND_ASSIGN(auto status, scheduler.ScheduleAndWait(inner));
+  EXPECT_TRUE(status.IsFinished()) << status.ToString();
 }
 
 }  // namespace bp::schedule::test

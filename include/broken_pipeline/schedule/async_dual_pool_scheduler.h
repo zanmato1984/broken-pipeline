@@ -66,6 +66,13 @@ namespace bp::schedule {
 ///
 /// The scheduler can either own its executors (constructed with thread counts) or
 /// attach to externally managed Folly executors.
+///
+/// A task (or continuation) must not wait for a task group of the same scheduler, with
+/// `WaitTaskGroup`, `ScheduleAndWait` or `RunPipeline`: it would hold a worker that the
+/// group may need, and once every worker waits, nothing runs the groups. Such a wait
+/// does not block: it returns `Status::Invalid`, and `RunPipeline` returns that before
+/// it starts anything (see `IsWorkerThread`). Have the task return `Blocked` on a
+/// resumer that the other group resumes instead.
 class AsyncDualPoolScheduler {
  public:
   /// @brief Construct and own CPU/IO thread pools.
@@ -113,6 +120,9 @@ class AsyncDualPoolScheduler {
   /// @brief Wait for a scheduled TaskGroup to finish and return its final status.
   ///
   /// A group is waited for once, by one thread: waiting again returns an error.
+  /// Waiting on a worker thread of this scheduler (`IsWorkerThread()`) returns
+  /// `Status::Invalid` instead of blocking, and leaves the group running: the handle
+  /// can still be waited for elsewhere, and destroying it cancels the group.
   Result<TaskStatus> WaitTaskGroup(TaskGroupHandle& handle) const;
 
   /// @brief Cancels a scheduled TaskGroup: no task instance runs another step, and those
@@ -137,9 +147,21 @@ class AsyncDualPoolScheduler {
                       std::function<void(std::uint64_t)> hook) const;
 
   /// @brief Convenience helper to schedule a TaskGroup and wait for completion.
+  ///
+  /// On a worker thread of this scheduler (`IsWorkerThread()`), it schedules nothing and
+  /// returns `Status::Invalid`.
   Result<TaskStatus> ScheduleAndWait(const TaskGroup& group,
                                      const void* context = nullptr,
                                      std::vector<TaskStatus>* statuses = nullptr);
+
+  /// @brief Whether the calling thread is running a task step or a continuation of a
+  /// group on this scheduler's executors (scheduled by this scheduler, or by another
+  /// one on the same executors).
+  ///
+  /// Waiting for a group of this scheduler there could deadlock, so `WaitTaskGroup`,
+  /// `ScheduleAndWait` and `RunPipeline` refuse to. Other work that a host runs on the
+  /// same executors is not detected.
+  bool IsWorkerThread() const;
 
  private:
   struct TaskState;

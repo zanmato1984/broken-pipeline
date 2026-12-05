@@ -21,6 +21,7 @@
 #include "detail/task_group_runtime.h"
 #include "traits.h"
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -131,6 +132,14 @@ concept ReportsFirstFailure = requires(const Scheduler& scheduler,
                                        const typename Scheduler::TaskGroupHandle& handle,
                                        std::function<void(std::uint64_t)> hook) {
   scheduler.OnFirstFailure(handle, std::move(hook));
+};
+
+/// @brief Whether `Scheduler` can tell that the calling thread is one of its workers
+/// (`IsWorkerThread`), where waiting for one of its groups could deadlock, as
+/// `AsyncDualPoolScheduler` does.
+template <typename Scheduler>
+concept KnowsItsWorkerThreads = requires(const Scheduler& scheduler) {
+  { scheduler.IsWorkerThread() } -> std::convertible_to<bool>;
 };
 
 /// @brief One run of `RunPipeline`: its backends, and what stops it.
@@ -402,16 +411,29 @@ class PipelineRun {
 ///
 /// Each backend is waited for by a thread `RunPipeline` starts for it.
 ///
+/// Called on a worker thread of `scheduler` (by a task of an `AsyncDualPoolScheduler`
+/// that runs a pipeline on the same scheduler, see its `IsWorkerThread`), the run would
+/// hold a worker that its groups may need, and could deadlock. It then starts nothing
+/// and returns `Status::Invalid`.
+///
 /// `Scheduler` is any scheduler of `bp::schedule` (or one with the same
 /// `ScheduleTaskGroup`, `WaitTaskGroup` and `CancelTaskGroup` members, and optionally
-/// `OnFirstFailure`, waiting and cancelling being safe from different threads; an
-/// `OnFirstFailure` passes its hooks a number of `detail::NextFailureSequence()` taken
-/// as the failure happened). A host that needs another policy (overlapping
-/// pipelinexes, its own error handling) can follow the same order with those members.
+/// `OnFirstFailure` and `IsWorkerThread`, waiting and cancelling being safe from
+/// different threads; an `OnFirstFailure` passes its hooks a number of
+/// `detail::NextFailureSequence()` taken as the failure happened). A host that needs
+/// another policy (overlapping pipelinexes, its own error handling) can follow the same
+/// order with those members.
 template <typename Scheduler>
 Result<TaskStatus> RunPipeline(Scheduler& scheduler, const PipelineExec& exec,
                                const TaskContext& task_ctx,
                                const CancellationToken& cancel = CancellationToken()) {
+  if constexpr (detail::KnowsItsWorkerThreads<Scheduler>) {
+    if (scheduler.IsWorkerThread()) {
+      return Status::Invalid(
+          "RunPipeline: called on a worker thread of the scheduler, where waiting for "
+          "the pipeline's task groups could deadlock; nothing was started");
+    }
+  }
   if (cancel.IsCancelled()) {
     return TaskStatus::Cancelled();
   }
