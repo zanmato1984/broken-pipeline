@@ -16,8 +16,6 @@ cmake_minimum_required(VERSION 3.20)
 
 project(system-arrow LANGUAGES CXX)
 
-find_package(Arrow CONFIG REQUIRED)
-
 if (TARGET Arrow::arrow)
   message(FATAL_ERROR "Arrow::arrow is already defined.")
 endif()

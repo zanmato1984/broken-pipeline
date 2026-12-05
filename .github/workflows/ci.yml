@@ -60,6 +60,19 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure --timeout 300 --repeat until-fail:20
 
+      # The installed headers and exported CMake package must work on their own.
+      - name: Install and consume
+        if: matrix.sanitize == ''
+        run: |
+          cmake --install build --prefix "$RUNNER_TEMP/prefix"
+          cmake -S tests/install-consumer -B build/consumer -G Ninja \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror" \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/prefix"
+          cmake --build build/consumer
+          ./build/consumer/install-consumer
+
+
   # Everything, including the Arrow/Folly schedule runtime, in the conda dev environment.
   full:
     name: full (conda, Arrow + Folly)

@@ -51,9 +51,13 @@ Optional schedule runtime (Apache Arrow + Folly, re-exporting Arrow traits):
   use (`CallbackResumer` with `ConditionalAwaiter` or `FutureAwaiter`, `CoroResumer` with
   `CoroAwaiter`, `SingleThreadResumer` with `SingleThreadAwaiter`)
 
-CMake target:
-- `broken_pipeline` (INTERFACE)
+CMake targets:
+- `broken_pipeline::broken_pipeline` (header-only INTERFACE target)
 - `broken_pipeline::schedule` (optional compiled library; see Schedule runtime)
+
+Both are available from a subproject (`add_subdirectory`) and from an installed package
+(`cmake --install`, then `find_package(broken_pipeline CONFIG REQUIRED)`);
+`tests/install-consumer` is a minimal consumer of the installed package.
 
 Include everything:
 
@@ -315,12 +319,20 @@ Compilation:
   exists for host-level orchestration but is not used by `bp::Compile`. One example is an
   aggregation implemented as a sink that uses `SinkOp::ImplicitSource()` to provide a source
   for emitting group-by results into a subsequent pipeline stage.
+- Pipelinexes are ordered by data dependency: the pipelinexe that reads an implicit source
+  comes after every pipelinexe with a channel that runs the pipe producing it. When several
+  channels share that pipe, the implicit source is read only after all of them are done.
+- `bp::Compile` rejects pipelines it cannot run, throwing `std::invalid_argument` with the
+  pipeline's name: a dop of 0, a source that feeds more than one channel (each channel
+  needs its own source), and a pipe that appears twice on one path (it would feed its own
+  implicit source).
 
 Lifetime:
 - Pipeline stores raw pointers. Operator instances must outlive the compiled plan and any
   tasks created from it.
-- Implicit sources returned from PipeOp::ImplicitSource() are owned by the compiled plan and
-  kept alive by each Pipelinexe.
+- Implicit sources returned from `PipeOp::ImplicitSource()` are owned by the compiled plan.
+  Each Pipelinexe, and each task group made from one, shares that ownership, so a task
+  group stays valid after the `PipelineExec` it came from is destroyed.
 - Implicit sources returned from `SinkOp::ImplicitSource()` are owned by the host orchestration
   that calls it.
 
@@ -355,8 +367,9 @@ Semantics:
   the error returns that error; subsequent calls return `TaskStatus::Cancelled()`.
 - An operator output that breaks the protocol is reported through
   `Traits::ProtocolError` (see Traits) and then cancels the plan the same way.
-- An exception thrown by an operator propagates out of the task call unchanged. The
-  schedulers below turn it into an error.
+- An exception thrown by an operator cancels the plan, then propagates out of the task
+  call unchanged; other task instances then return `TaskStatus::Cancelled()`. The
+  schedulers below turn the exception into an error.
 
 Concurrency requirements:
 - A scheduler must not execute the same Task instance concurrently.
@@ -395,7 +408,8 @@ What it provides:
   - `SequentialCoroScheduler`: runs one task instance at a time, as coroutines, on no
     thread of its own. All its task groups share one process-wide engine, driven by
     whichever thread is waiting in `WaitTaskGroup()`; task instances interleave
-    round-robin. Useful for tests and debugging.
+    round-robin. Useful for tests and debugging. Dropping a handle without waiting
+    cancels its group and waits until no thread is running its coroutines.
 
 All four schedulers give a task group the same error semantics:
 - The result is the first error in task-id order; else `TaskStatus::Cancelled()` if any
@@ -405,6 +419,8 @@ All four schedulers give a task group the same error semantics:
 - The first task instance to fail cancels the group: siblings waiting on an awaiter are
   woken, and no task instance runs again. A sibling blocked on a resumer that only the
   failed task would have resumed therefore does not hang the group.
+- Per-step task statuses are recorded only when the caller passes a `statuses` vector;
+  otherwise a long-running group keeps no per-step history.
 
 Minimal usage:
 
@@ -469,9 +485,10 @@ cmake --build --preset tests
 ctest --preset tests
 ```
 
-CI (`.github/workflows/ci.yml`) runs the core tests with GCC and Clang (Clang under
-AddressSanitizer and UndefinedBehaviorSanitizer) and the full suite in the conda
-environment.
+CI (`.github/workflows/ci.yml`) runs the core tests with GCC, with Clang under
+AddressSanitizer and UndefinedBehaviorSanitizer, and with Clang under ThreadSanitizer;
+builds `tests/install-consumer` against the installed package; and runs the full suite
+and the system-Arrow example in the conda environment.
 
 ## License
 
