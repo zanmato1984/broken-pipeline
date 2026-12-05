@@ -124,7 +124,9 @@ class NaiveParallelScheduler {
   /// (returns an error or throws): on the thread that runs that task instance, before
   /// the group is cancelled, or at once on this thread if one failed already. Never
   /// called if none fails (an error from the group's continuation is reported only by
-  /// `WaitTaskGroup`). `hook` must be quick and must not wait for a group. Thread-safe.
+  /// `WaitTaskGroup`). `hook` must be quick and must not wait for a group. It should not
+  /// throw either: an exception it throws on the task instance's thread is dropped (the
+  /// group still reports the task's error and is cancelled). Thread-safe.
   ///
   /// `sequence` orders the failure in time among the task failures of every group in
   /// the process: a smaller number was taken earlier. It is taken when the failure

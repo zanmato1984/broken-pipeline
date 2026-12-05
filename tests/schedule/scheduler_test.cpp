@@ -1914,4 +1914,62 @@ TYPED_TEST(ScheduleTest, AssigningOverOrErasingAHandleCancelsItsGroup) {
   }
 }
 
+// Issue #6, suspected bug 4: a failure hook that throws on the failing task's thread
+// is dropped. It must not keep the group from being cancelled (the sibling blocked on
+// a resumer nothing resumes would hang), nor the next hook from running, nor replace
+// the task's error. Registered after the failure, a hook runs at once and its
+// exception reaches the caller.
+TYPED_TEST(ScheduleTest, AFailureHookThatThrowsDoesNotKeepTheGroupFromBeingCancelled) {
+  TypeParam holder;
+  std::atomic<bool> armed = false;
+  std::mutex mutex;
+  std::vector<std::shared_ptr<Resumer>> resumers;
+  bool unstick = false;
+  Task task("Task",
+            [&](const TaskContext& task_ctx, TaskId task_id) -> Result<TaskStatus> {
+              if (task_id == 0) {
+                if (!armed) {
+                  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                  return TaskStatus::Continue();
+                }
+                return Status::Invalid("the task's error");
+              }
+              std::lock_guard<std::mutex> lock(mutex);
+              if (unstick) {
+                return TaskStatus::Finished();
+              }
+              ARROW_ASSIGN_OR_RAISE(auto blocking, BlockOnNewResumer(task_ctx));
+              resumers.push_back(std::move(blocking.first));
+              return std::move(blocking.second);
+            });
+  auto handle = holder.scheduler.ScheduleTaskGroup(TaskGroup("Group", std::move(task), 2),
+                                                   holder.scheduler.MakeTaskContext());
+  holder.scheduler.OnFirstFailure(
+      handle, [](std::uint64_t) { throw std::runtime_error("the hook's exception"); });
+  std::atomic<int> next_hook_runs = 0;
+  holder.scheduler.OnFirstFailure(handle, [&](std::uint64_t) { ++next_hook_runs; });
+  armed = true;
+
+  auto waiting = std::async(std::launch::async,
+                            [&] { return holder.scheduler.WaitTaskGroup(handle); });
+  if (waiting.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      unstick = true;
+      for (auto& resumer : resumers) {
+        resumer->Resume();
+      }
+    }
+    ADD_FAILURE() << "the group was not cancelled";
+  }
+  auto result = waiting.get();
+  ASSERT_FALSE(result.ok()) << result->ToString();
+  EXPECT_EQ(result.status().message(), "the task's error");
+  EXPECT_EQ(next_hook_runs, 1);
+
+  EXPECT_THROW(holder.scheduler.OnFirstFailure(
+                   handle, [](std::uint64_t) { throw std::runtime_error("late"); }),
+               std::runtime_error);
+}
+
 }  // namespace bp::schedule::test

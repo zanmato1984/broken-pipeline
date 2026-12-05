@@ -79,6 +79,12 @@ class GroupCancellation {
   /// to fail is the one whose error the group reports (see `FinishTaskGroup`); its
   /// failure takes a number of `NextFailureSequence()` and runs the hooks of
   /// `OnFirstFailure()` with it first.
+  ///
+  /// It is called on a scheduler's thread, after the task's error was recorded (in a
+  /// coroutine scheduler, from a `noexcept` `unhandled_exception()`): there is nobody
+  /// to report a hook's exception to, and letting it escape would skip the rest of the
+  /// hooks and `Cancel()`, leaving siblings blocked on an awaiter forever. So an
+  /// exception a hook throws here is dropped, and every hook and `Cancel()` still run.
   void Fail(TaskId task_id) {
     TaskId none = kNoTask;
     if (first_failure_.compare_exchange_strong(none, task_id,
@@ -92,7 +98,11 @@ class GroupCancellation {
         hooks.swap(failure_hooks_);
       }
       for (auto& hook : hooks) {
-        hook(sequence);
+        try {
+          hook(sequence);
+        } catch (...) {
+          // Dropped, see above: the group reports the task's error.
+        }
       }
     }
     Cancel();
@@ -102,7 +112,9 @@ class GroupCancellation {
   /// thread that records the failure, before the group is cancelled, or at once on this
   /// thread if a task failed already. Either way `sequence` is the number the failure
   /// took when it was recorded, so a hook registered late still orders it by when it
-  /// happened. Never runs if no task fails.
+  /// happened. Never runs if no task fails. An exception `hook` throws on the failing
+  /// task's thread is dropped (see `Fail`); one it throws when run at once propagates
+  /// to the caller.
   void OnFirstFailure(std::function<void(std::uint64_t)> hook) {
     std::uint64_t sequence = 0;
     {
