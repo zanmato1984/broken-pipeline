@@ -36,9 +36,13 @@ namespace bp::schedule {
 /// @brief Minimal scheduler that runs each Task instance in a std::async thread.
 ///
 /// Behavior overview:
-/// - Uses `detail::CallbackResumer` and `detail::ConditionalAwaiter` to block when tasks are `Blocked`.
+/// - Uses `detail::CallbackResumer` and `detail::ConditionalAwaiter` to block when tasks
+/// are `Blocked`.
 /// - Executes each task instance in its own `std::async` future.
 /// - Aggregates per-task results and optionally invokes the TaskGroup continuation.
+/// - The first task instance to fail (return an error or throw) cancels the group: task
+///   instances still waiting on an awaiter are woken and, like every task instance not
+///   yet finished, end with `TaskStatus::Cancelled()` instead of running again.
 ///
 /// This scheduler does not provide work stealing or dedicated CPU/IO pools; it is
 /// best suited to small test cases or as a reference for integrating a richer
@@ -70,14 +74,9 @@ class NaiveParallelScheduler {
   Result<TaskStatus> WaitTaskGroup(TaskGroupHandle& handle) const;
 
   /// @brief Convenience helper to schedule a TaskGroup and wait for completion.
-  Result<TaskStatus> ScheduleAndWait(const TaskGroup& group, const void* context = nullptr,
+  Result<TaskStatus> ScheduleAndWait(const TaskGroup& group,
+                                     const void* context = nullptr,
                                      std::vector<TaskStatus>* statuses = nullptr) const;
-
- private:
-  using ConcreteTask = std::future<Result<TaskStatus>>;
-
-  ConcreteTask MakeTask(const Task& task, const TaskContext& task_ctx, TaskId task_id,
-                        std::shared_ptr<std::vector<TaskStatus>> status_log) const;
 };
 
 }  // namespace bp::schedule

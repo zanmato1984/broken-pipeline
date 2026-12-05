@@ -1,0 +1,153 @@
+// Copyright 2026 Rossi Sun
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#pragma once
+
+/// @file task_group_runtime.h
+///
+/// @brief Bookkeeping shared by every scheduler in `bp::schedule`: group-wide
+/// cancellation, exception-safe task invocation, and result aggregation.
+
+#include "../traits.h"
+
+#include <atomic>
+#include <cstddef>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <utility>
+#include <vector>
+
+namespace bp::schedule::detail {
+
+/// @brief Cancellation shared by the task instances of one scheduled task group.
+///
+/// When a task instance fails, its scheduler cancels the group: no task instance is
+/// invoked again (each reports `TaskStatus::Cancelled()`), and task instances waiting
+/// on an awaiter are woken so that they observe it. Without the wake-up, a sibling
+/// blocked on a resumer that only the failed task would have resumed waits forever.
+class GroupCancellation {
+ public:
+  explicit GroupCancellation(std::size_t num_tasks) : interrupts_(num_tasks) {}
+
+  bool IsCancelled() const { return cancelled_.load(std::memory_order_acquire); }
+
+  /// @brief Records how to wake task `task_id`, which is about to wait on an awaiter.
+  ///
+  /// Returns false, and records nothing, if the group is already cancelled: the caller
+  /// must then not wait. Registration and cancellation are serialized, so a task
+  /// instance is either woken by its awaiter, or by `Cancel()`, or never waits.
+  bool Park(TaskId task_id, std::function<void()> interrupt) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (IsCancelled()) {
+      return false;
+    }
+    interrupts_[task_id] = std::move(interrupt);
+    return true;
+  }
+
+  /// @brief Forgets the wake-up of task `task_id` once its wait is over.
+  void Unpark(TaskId task_id) {
+    std::function<void()> interrupt;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      interrupt = std::exchange(interrupts_[task_id], nullptr);
+    }
+  }
+
+  /// @brief Cancels the group and wakes every waiting task instance.
+  void Cancel() {
+    std::vector<std::function<void()>> interrupts;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      cancelled_.store(true, std::memory_order_release);
+      for (auto& interrupt : interrupts_) {
+        if (interrupt) {
+          interrupts.push_back(std::exchange(interrupt, nullptr));
+        }
+      }
+    }
+    for (auto& interrupt : interrupts) {
+      interrupt();
+    }
+  }
+
+ private:
+  std::mutex mutex_;
+  std::atomic_bool cancelled_{false};
+  std::vector<std::function<void()>> interrupts_;
+};
+
+/// @brief Runs one step of `task`, reporting a thrown exception as an error.
+inline Result<TaskStatus> InvokeTask(const Task& task, const TaskContext& task_ctx,
+                                     TaskId task_id) {
+  try {
+    return task(task_ctx, task_id);
+  } catch (const std::exception& e) {
+    return Status::UnknownError("task '", task.Name(), "' threw: ", e.what());
+  } catch (...) {
+    return Status::UnknownError("task '", task.Name(), "' threw a non-std exception");
+  }
+}
+
+/// @brief Runs `cont`, reporting a thrown exception as an error.
+inline Result<TaskStatus> InvokeContinuation(const Continuation& cont,
+                                             const TaskContext& task_ctx) {
+  try {
+    return cont(task_ctx);
+  } catch (const std::exception& e) {
+    return Status::UnknownError("continuation '", cont.Name(), "' threw: ", e.what());
+  } catch (...) {
+    return Status::UnknownError("continuation '", cont.Name(),
+                                "' threw a non-std exception");
+  }
+}
+
+/// @brief Computes the result of a task group once every task instance is done.
+///
+/// The result is the first error in task-id order, else `Cancelled()` if any task
+/// instance was cancelled, else the continuation's result (`Finished()` without one).
+/// Per-task status logs are appended to `statuses` (if non-null) in task-id order.
+inline Result<TaskStatus> FinishTaskGroup(
+    const std::vector<Result<TaskStatus>>& results,
+    const std::optional<Continuation>& cont, const TaskContext& task_ctx,
+    const std::vector<std::shared_ptr<std::vector<TaskStatus>>>& task_statuses,
+    std::vector<TaskStatus>* statuses) {
+  if (statuses != nullptr) {
+    for (const auto& per_task : task_statuses) {
+      if (per_task != nullptr) {
+        statuses->insert(statuses->end(), per_task->begin(), per_task->end());
+      }
+    }
+  }
+
+  bool any_cancelled = false;
+  for (const auto& result : results) {
+    if (!result.ok()) {
+      return result.status();
+    }
+    any_cancelled = any_cancelled || result->IsCancelled();
+  }
+  if (any_cancelled) {
+    return TaskStatus::Cancelled();
+  }
+  if (cont.has_value()) {
+    return InvokeContinuation(*cont, task_ctx);
+  }
+  return TaskStatus::Finished();
+}
+
+}  // namespace bp::schedule::detail

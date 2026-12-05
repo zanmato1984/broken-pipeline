@@ -33,6 +33,13 @@
 namespace bp::schedule {
 
 /// @brief Coroutine scheduler that runs tasks cooperatively on a worker pool.
+///
+/// Each scheduled task group gets its own pool of `min(num_tasks, hardware threads)`
+/// workers, which resume ready task coroutines until all of them are done.
+/// `TaskStatus::Yield()` re-queues the task instance behind the other ready ones.
+/// - The first task instance to fail (return an error or throw) cancels the group: task
+///   instances still waiting on an awaiter are woken and, like every task instance not
+///   yet finished, end with `TaskStatus::Cancelled()` instead of running again.
 class ParallelCoroScheduler {
  public:
   ParallelCoroScheduler() = default;

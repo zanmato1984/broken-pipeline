@@ -39,10 +39,14 @@ Result<std::shared_ptr<ConditionalAwaiter>> ConditionalAwaiter::MakeConditionalA
       assert(false && "ConditionalAwaiter expects resumer type CallbackResumer");
       return Status::Invalid("ConditionalAwaiter: unexpected resumer type");
     }
-    casted->AddCallback([awaiter]() {
-      std::unique_lock<std::mutex> lock(awaiter->mutex_);
-      awaiter->readies_++;
-      awaiter->cv_.notify_one();
+    // Weak: resumers must not keep their awaiter alive (that would be a cycle, leaked
+    // whenever a resumer never fires). Whoever waits on the awaiter owns it.
+    casted->AddCallback([weak = std::weak_ptr<ConditionalAwaiter>(awaiter)]() {
+      if (auto awaiter = weak.lock()) {
+        std::unique_lock<std::mutex> lock(awaiter->mutex_);
+        awaiter->readies_++;
+        awaiter->cv_.notify_all();
+      }
     });
   }
   return awaiter;
@@ -50,9 +54,15 @@ Result<std::shared_ptr<ConditionalAwaiter>> ConditionalAwaiter::MakeConditionalA
 
 void ConditionalAwaiter::Wait() {
   std::unique_lock<std::mutex> lock(mutex_);
-  while (readies_ < num_readies_) {
+  while (readies_ < num_readies_ && !interrupted_) {
     cv_.wait(lock);
   }
+}
+
+void ConditionalAwaiter::Interrupt() {
+  std::unique_lock<std::mutex> lock(mutex_);
+  interrupted_ = true;
+  cv_.notify_all();
 }
 
 }  // namespace bp::schedule::detail

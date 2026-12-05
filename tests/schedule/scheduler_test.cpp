@@ -25,11 +25,17 @@
 #include <folly/executors/IOThreadPoolExecutor.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <future>
+#include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <unordered_set>
 #include <vector>
 
@@ -150,12 +156,13 @@ TYPED_TEST(ScheduleTest, YieldTask) {
   constexpr std::size_t num_tasks = kCpuThreadPoolSize * 4;
   std::mutex cpu_thread_ids_mutex, io_thread_ids_mutex;
   std::unordered_set<std::thread::id> cpu_thread_ids, io_thread_ids;
-  std::vector<bool> task_yielded(num_tasks, false);
+  // Not vector<bool>: task instances write their own elements concurrently.
+  std::vector<char> task_yielded(num_tasks, 0);
 
   Task task("YieldTask", [&](const TaskContext&, TaskId task_id) -> Result<TaskStatus> {
     std::this_thread::sleep_for(kTinySleep);
     if (!task_yielded[task_id]) {
-      task_yielded[task_id] = true;
+      task_yielded[task_id] = 1;
       {
         std::lock_guard<std::mutex> lock(cpu_thread_ids_mutex);
         cpu_thread_ids.insert(std::this_thread::get_id());
@@ -172,6 +179,14 @@ TYPED_TEST(ScheduleTest, YieldTask) {
   auto result = this->ScheduleTask(std::move(task), num_tasks);
   ASSERT_OK(result);
   ASSERT_TRUE(result->IsFinished()) << result->ToString();
+  EXPECT_EQ(std::count(task_yielded.begin(), task_yielded.end(), 1),
+            static_cast<std::ptrdiff_t>(num_tasks));
+  if constexpr (std::is_same_v<TypeParam, AsyncDualPoolSchedulerHolder>) {
+    // The step after a yield runs on the IO pool, the others on the CPU pool.
+    for (const auto& id : io_thread_ids) {
+      EXPECT_EQ(cpu_thread_ids.count(id), 0u);
+    }
+  }
 }
 
 TYPED_TEST(ScheduleTest, BlockedTask) {
@@ -365,6 +380,192 @@ TYPED_TEST(ScheduleTest, ErrorAndCancel) {
   ASSERT_FALSE(result.ok());
   ASSERT_EQ(result.status().message(), "42");
   kickoff.get();
+}
+
+namespace {
+
+/// Resumes resumers from its own thread, so that resumption races with suspension.
+class BackgroundResumer {
+ public:
+  BackgroundResumer() : thread_([this] { Run(); }) {}
+  ~BackgroundResumer() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stop_ = true;
+    }
+    cv_.notify_one();
+    thread_.join();
+  }
+
+  void Resume(std::shared_ptr<Resumer> resumer) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      queue_.push_back(std::move(resumer));
+    }
+    cv_.notify_one();
+  }
+
+ private:
+  void Run() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (true) {
+      cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+      if (queue_.empty()) {
+        return;
+      }
+      auto resumer = std::move(queue_.front());
+      queue_.pop_front();
+      lock.unlock();
+      resumer->Resume();
+      lock.lock();
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::deque<std::shared_ptr<Resumer>> queue_;
+  bool stop_ = false;
+  std::thread thread_;
+};
+
+Result<std::pair<std::shared_ptr<Resumer>, TaskStatus>> BlockOnNewResumer(
+    const TaskContext& task_ctx) {
+  ARROW_ASSIGN_OR_RAISE(auto resumer, task_ctx.resumer_factory());
+  ARROW_ASSIGN_OR_RAISE(auto awaiter, task_ctx.awaiter_factory({resumer}));
+  return std::make_pair(std::move(resumer), TaskStatus::Blocked(std::move(awaiter)));
+}
+
+}  // namespace
+
+// Regression: a scheduler must count a task instance as done exactly once, even when a
+// resumer fires while the instance is still suspending. Every instance blocks many
+// times; the continuation must still run after all of them, exactly once.
+TYPED_TEST(ScheduleTest, BlockedTasksResumedConcurrently) {
+  constexpr std::size_t num_tasks = 16;
+  constexpr int num_blocks = 50;
+  BackgroundResumer background;
+  std::vector<int> blocks(num_tasks, 0);
+  std::atomic<std::size_t> finished = 0, cont_saw = 0, cont_runs = 0;
+
+  Task task("Task",
+            [&](const TaskContext& task_ctx, TaskId task_id) -> Result<TaskStatus> {
+              if (blocks[task_id]++ < num_blocks) {
+                ARROW_ASSIGN_OR_RAISE(auto blocked, BlockOnNewResumer(task_ctx));
+                background.Resume(std::move(blocked.first));
+                return std::move(blocked.second);
+              }
+              finished++;
+              return TaskStatus::Finished();
+            });
+  Continuation cont("Cont", [&](const TaskContext&) -> Result<TaskStatus> {
+    cont_saw = finished.load();
+    cont_runs++;
+    return TaskStatus::Finished();
+  });
+
+  auto result = this->ScheduleTask(std::move(task), num_tasks, std::move(cont));
+  ASSERT_OK(result);
+  ASSERT_TRUE(result->IsFinished()) << result->ToString();
+  EXPECT_EQ(cont_saw, num_tasks);
+  EXPECT_EQ(cont_runs, 1u);
+}
+
+// An error cancels the group: siblings blocked on resumers that nobody will resume are
+// woken, and none of them runs again.
+TYPED_TEST(ScheduleTest, ErrorWakesBlockedSiblings) {
+  constexpr std::size_t num_tasks = 8;
+  std::mutex mutex;
+  std::vector<std::shared_ptr<Resumer>> resumers;
+  std::vector<int> calls(num_tasks, 0);
+  bool hung = false;
+
+  Task task("Task",
+            [&](const TaskContext& task_ctx, TaskId task_id) -> Result<TaskStatus> {
+              std::lock_guard<std::mutex> lock(mutex);
+              ++calls[task_id];
+              if (hung) {
+                return TaskStatus::Finished();
+              }
+              if (task_id == 0) {
+                if (resumers.size() < num_tasks - 1) {
+                  return TaskStatus::Yield();  // let the siblings block first
+                }
+                return Status::UnknownError("boom");
+              }
+              ARROW_ASSIGN_OR_RAISE(auto blocked, BlockOnNewResumer(task_ctx));
+              resumers.push_back(std::move(blocked.first));
+              return std::move(blocked.second);
+            });
+
+  auto future = std::async(std::launch::async, [&]() {
+    return this->ScheduleTask(std::move(task), num_tasks);
+  });
+  if (future.wait_for(std::chrono::seconds(20)) != std::future_status::ready) {
+    std::lock_guard<std::mutex> lock(mutex);
+    hung = true;  // unhang the test before failing it
+    for (auto& resumer : resumers) {
+      resumer->Resume();
+    }
+    ADD_FAILURE() << "the group hung after an error";
+  }
+  auto result = future.get();
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.status().message(), "boom");
+  for (TaskId task_id = 1; task_id < num_tasks; ++task_id) {
+    EXPECT_EQ(calls[task_id], 1) << "task " << task_id;
+  }
+}
+
+TYPED_TEST(ScheduleTest, TaskExceptionIsAnError) {
+  constexpr std::size_t num_tasks = 4;
+  std::vector<int> steps(num_tasks, 0);
+  Task task("Thrower", [&](const TaskContext&, TaskId task_id) -> Result<TaskStatus> {
+    if (task_id == 2) {
+      throw std::runtime_error("kaboom");
+    }
+    // The siblings keep going until cancelled (bounded, so a regression fails, not
+    // hangs).
+    std::this_thread::sleep_for(kTinySleep);
+    return ++steps[task_id] < 200 ? TaskStatus::Continue() : TaskStatus::Finished();
+  });
+
+  auto result = this->ScheduleTask(std::move(task), num_tasks);
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.status().message(), "task 'Thrower' threw: kaboom");
+}
+
+TYPED_TEST(ScheduleTest, ContinuationExceptionIsAnError) {
+  Task task("Task", [](const TaskContext&, TaskId) -> Result<TaskStatus> {
+    return TaskStatus::Finished();
+  });
+  Continuation cont("Cont", [](const TaskContext&) -> Result<TaskStatus> {
+    throw std::runtime_error("kaboom");
+  });
+
+  auto result = this->ScheduleTask(std::move(task), 2, std::move(cont));
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.status().message(), "continuation 'Cont' threw: kaboom");
+}
+
+// Task groups keep the executors, not the scheduler: moving the scheduler (and freeing
+// the moved-from one) while a group runs is fine.
+TEST(AsyncDualPoolSchedulerTest, MoveWhileRunning) {
+  auto source =
+      std::make_unique<AsyncDualPoolScheduler>(/*cpu_threads=*/2, /*io_threads=*/1);
+  std::atomic<int> steps = 0;
+  Task task("Task", [&](const TaskContext&, TaskId) -> Result<TaskStatus> {
+    std::this_thread::sleep_for(kTinySleep);
+    return ++steps < 20 ? TaskStatus::Continue() : TaskStatus::Finished();
+  });
+  TaskGroup group("Group", std::move(task), 1);
+  auto handle = source->ScheduleTaskGroup(group, source->MakeTaskContext());
+
+  AsyncDualPoolScheduler target(std::move(*source));
+  source.reset();
+
+  auto result = target.WaitTaskGroup(handle);
+  ASSERT_OK(result);
+  EXPECT_TRUE(result->IsFinished());
 }
 
 }  // namespace bp::schedule::test

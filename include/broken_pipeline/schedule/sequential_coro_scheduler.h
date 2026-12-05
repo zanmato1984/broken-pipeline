@@ -18,8 +18,7 @@
 ///
 /// @brief Single-threaded coroutine scheduler.
 ///
-/// This scheduler runs all task instances cooperatively on the calling thread
-/// using C++20 coroutines. No background threads are created.
+/// Runs task instances one at a time as C++20 coroutines, without creating threads.
 
 #include "detail/single_thread_awaiter.h"
 #include "detail/single_thread_resumer.h"
@@ -36,6 +35,21 @@ class SequentialCoroHandle;
 namespace bp::schedule {
 
 /// @brief Single-threaded scheduler using coroutine suspension.
+///
+/// Every task group scheduled by any `SequentialCoroScheduler` joins one process-wide
+/// engine with a single ready queue. The engine has no threads of its own: a thread
+/// blocked in `WaitTaskGroup()` drives it, resuming ready task instances of *every*
+/// scheduled group (one thread at a time; other waiting threads sleep until their group
+/// completes or take over driving). So at most one task instance runs at any moment,
+/// and a scheduled group makes progress only while some thread waits on a group.
+///
+/// A task instance that returns `TaskStatus::Continue()` goes to the back of the ready
+/// queue, so task instances interleave round-robin. A blocked task instance is resumed
+/// when its resumer fires, from any thread.
+///
+/// The first task instance to fail (return an error or throw) cancels the group: task
+/// instances still waiting on an awaiter are woken and, like every task instance not
+/// yet finished, end with `TaskStatus::Cancelled()` instead of running again.
 class SequentialCoroScheduler {
  public:
   SequentialCoroScheduler() = default;

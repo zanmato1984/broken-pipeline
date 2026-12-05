@@ -44,11 +44,15 @@ namespace bp::schedule {
 /// @brief Production-oriented scheduler using separate CPU and IO pools.
 ///
 /// Behavior overview:
-/// - Uses `detail::CallbackResumer` and `detail::FutureAwaiter` to suspend and resume blocked tasks.
+/// - Uses `detail::CallbackResumer` and `detail::FutureAwaiter` to suspend and resume
+/// blocked tasks.
 /// - Routes tasks to the IO pool when `TaskHint::Type::IO` is set.
 /// - Treats `TaskStatus::Yield()` as a handoff point to the IO pool for a single
 ///   step, then resumes normal scheduling.
 /// - Aggregates per-task results and optionally invokes the TaskGroup continuation.
+/// - The first task instance to fail (return an error or throw) cancels the group: task
+///   instances still waiting on an awaiter are woken and, like every task instance not
+///   yet finished, end with `TaskStatus::Cancelled()` instead of running again.
 ///
 /// The scheduler can either own its executors (constructed with thread counts) or
 /// attach to externally managed Folly executors.
@@ -64,8 +68,11 @@ class AsyncDualPoolScheduler {
 
   AsyncDualPoolScheduler(const AsyncDualPoolScheduler&) = delete;
   AsyncDualPoolScheduler& operator=(const AsyncDualPoolScheduler&) = delete;
-  AsyncDualPoolScheduler(AsyncDualPoolScheduler&&) noexcept = default;
-  AsyncDualPoolScheduler& operator=(AsyncDualPoolScheduler&&) noexcept = default;
+  /// Moving is safe while task groups run: they hold the executors, not the scheduler.
+  /// Destroying a scheduler that owns its pools joins them, so do it only after every
+  /// task group it scheduled has finished.
+  AsyncDualPoolScheduler(AsyncDualPoolScheduler&&) noexcept;
+  AsyncDualPoolScheduler& operator=(AsyncDualPoolScheduler&&) noexcept;
 
   /// @brief Create a TaskContext configured with future-based resumers/awaiters.
   TaskContext MakeTaskContext(const void* context = nullptr) const;
@@ -96,8 +103,7 @@ class AsyncDualPoolScheduler {
   struct TaskState;
   using TaskFuture = folly::Future<Result<TaskStatus>>;
 
-  TaskFuture MakeTaskFuture(const Task& task, TaskContext task_ctx, TaskId task_id,
-                            std::shared_ptr<std::vector<TaskStatus>> status_log) const;
+  TaskFuture MakeTaskFuture(std::shared_ptr<TaskState> state) const;
 
   std::unique_ptr<folly::CPUThreadPoolExecutor> owned_cpu_executor_;
   std::unique_ptr<folly::IOThreadPoolExecutor> owned_io_executor_;

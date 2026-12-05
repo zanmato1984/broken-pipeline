@@ -72,6 +72,12 @@ class CoroAwaiter final : public Awaiter,
 
   void NotifyReady();
 
+  /// @brief Makes the awaiter ready regardless of its resumers.
+  ///
+  /// Schedulers call it to wake a task whose group was cancelled. Idempotent, and a
+  /// no-op once the awaiter is ready.
+  void Interrupt();
+
  private:
   struct ContinuationRecord {
     std::coroutine_handle<> continuation;
@@ -86,11 +92,13 @@ class CoroAwaiter final : public Awaiter,
 
   bool IsReady() const noexcept;
   bool Suspend(ScheduleFn schedule, std::coroutine_handle<> continuation);
+  void ScheduleContinuation();
 
   const std::size_t num_readies_;
   std::vector<std::shared_ptr<Resumer>> resumers_;
 
   std::atomic<std::size_t> readies_{0};
+  std::atomic_bool interrupted_{false};
   std::atomic<ContinuationRecord*> record_{nullptr};
 };
 

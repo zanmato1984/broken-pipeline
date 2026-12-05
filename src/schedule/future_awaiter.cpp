@@ -52,22 +52,34 @@ Result<std::shared_ptr<FutureAwaiter>> FutureAwaiter::MakeFutureAwaiter(
       assert(false && "FutureAwaiter expects resumer type CallbackResumer");
       return Status::Invalid("FutureAwaiter: unexpected resumer type");
     }
-    casted->AddCallback([awaiter]() { awaiter->OnResumed(); });
+    // Weak: resumers must not keep their awaiter alive (that would be a cycle, leaked
+    // whenever a resumer never fires). Whoever waits on the awaiter owns it.
+    casted->AddCallback([weak = std::weak_ptr<FutureAwaiter>(awaiter)]() {
+      if (auto awaiter = weak.lock()) {
+        awaiter->OnResumed();
+      }
+    });
   }
 
   return awaiter;
 }
 
 void FutureAwaiter::OnResumed() {
-  std::shared_ptr<folly::Promise<folly::Unit>> to_set;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    readies_++;
-    if (readies_ >= num_readies_ && promise_ != nullptr) {
-      to_set = std::exchange(promise_, nullptr);
-    }
+  std::unique_lock<std::mutex> lock(mutex_);
+  readies_++;
+  if (readies_ >= num_readies_) {
+    Fulfill(lock);
   }
+}
 
+void FutureAwaiter::Interrupt() {
+  std::unique_lock<std::mutex> lock(mutex_);
+  Fulfill(lock);
+}
+
+void FutureAwaiter::Fulfill(std::unique_lock<std::mutex>& lock) {
+  auto to_set = std::exchange(promise_, nullptr);
+  lock.unlock();
   if (to_set != nullptr) {
     try {
       to_set->setValue();

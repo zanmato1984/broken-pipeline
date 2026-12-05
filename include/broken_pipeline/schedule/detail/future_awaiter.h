@@ -61,11 +61,18 @@ class FutureAwaiter final : public Awaiter,
   static Result<std::shared_ptr<FutureAwaiter>> MakeFutureAwaiter(
       std::size_t num_readies, std::vector<std::shared_ptr<Resumer>> resumers);
 
+  /// @brief Makes the awaiter ready regardless of its resumers.
+  ///
+  /// Schedulers call it to wake a task whose group was cancelled. Idempotent, and a
+  /// no-op once the awaiter is ready.
+  void Interrupt();
+
  private:
   FutureAwaiter(std::size_t num_readies, std::vector<std::shared_ptr<Resumer>> resumers,
                 std::shared_ptr<folly::Promise<folly::Unit>> promise, Future future);
 
   void OnResumed();
+  void Fulfill(std::unique_lock<std::mutex>& lock);
 
   std::size_t num_readies_;
   std::vector<std::shared_ptr<Resumer>> resumers_;
