@@ -110,8 +110,8 @@ void RunUntilDone(ReadyQueue& queue, std::coroutine_handle<> root) {
   }
 }
 
-TaskCoro AwaitOnce(std::shared_ptr<detail::SingleThreadAwaiter> awaiter, ReadyQueue& queue,
-                   bool& finished) {
+TaskCoro AwaitOnce(std::shared_ptr<detail::SingleThreadAwaiter> awaiter,
+                   ReadyQueue& queue, bool& finished) {
   auto schedule = [&queue](std::coroutine_handle<> h) { queue.Enqueue(h); };
   co_await awaiter->Await(std::move(schedule));
   finished = true;
@@ -214,9 +214,8 @@ TEST(SingleThreadAwaiterTest, AllWaitFirst) {
   for (auto& resumer : resumers) {
     resumer = std::make_shared<detail::SingleThreadResumer>();
   }
-  ASSERT_OK_AND_ASSIGN(
-      auto awaiter, detail::SingleThreadAwaiter::MakeSingleThreadAwaiter(
-                        /*num_readies=*/num_resumers, resumers));
+  ASSERT_OK_AND_ASSIGN(auto awaiter, detail::SingleThreadAwaiter::MakeSingleThreadAwaiter(
+                                         /*num_readies=*/num_resumers, resumers));
 
   ReadyQueue queue;
   bool finished = false;
@@ -247,9 +246,8 @@ TEST(SingleThreadAwaiterTest, AllResumeFirst) {
     resumer = std::make_shared<detail::SingleThreadResumer>();
     resumer->Resume();
   }
-  ASSERT_OK_AND_ASSIGN(
-      auto awaiter, detail::SingleThreadAwaiter::MakeSingleThreadAwaiter(
-                        /*num_readies=*/num_resumers, resumers));
+  ASSERT_OK_AND_ASSIGN(auto awaiter, detail::SingleThreadAwaiter::MakeSingleThreadAwaiter(
+                                         /*num_readies=*/num_resumers, resumers));
 
   ReadyQueue queue;
   bool finished = false;
@@ -260,6 +258,30 @@ TEST(SingleThreadAwaiterTest, AllResumeFirst) {
   for (auto& resumer : resumers) {
     ASSERT_TRUE(resumer->IsResumed());
   }
+}
+
+// PipeExec hands a resumer that stays pending to every new awaiter while its lane blocks
+// again and again. The callbacks of awaiters that are gone must not pile up on it.
+TEST(SingleThreadAwaiterTest, APendingResumerKeepsNoCallbacksOfAwaitersThatAreGone) {
+  auto pending = std::make_shared<detail::SingleThreadResumer>();
+  for (int i = 0; i < 10000; ++i) {
+    ASSERT_OK_AND_ASSIGN(
+        auto awaiter, detail::SingleThreadAwaiter::MakeSingleThreadAwaiter(1, {pending}));
+  }
+  EXPECT_LT(pending->NumPendingCallbacks(), 32u);
+
+  // A live awaiter's callback stays, and runs.
+  ASSERT_OK_AND_ASSIGN(
+      auto awaiter, detail::SingleThreadAwaiter::MakeSingleThreadAwaiter(1, {pending}));
+  for (int i = 0; i < 100; ++i) {
+    ASSERT_OK_AND_ASSIGN(
+        auto gone, detail::SingleThreadAwaiter::MakeSingleThreadAwaiter(1, {pending}));
+  }
+  bool called = false;
+  pending->AddCallback([&called] { called = true; });
+  pending->Resume();
+  EXPECT_TRUE(called);
+  EXPECT_EQ(pending->NumPendingCallbacks(), 0u);
 }
 
 }  // namespace bp::schedule::test

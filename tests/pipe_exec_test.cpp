@@ -33,6 +33,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -45,9 +46,9 @@ using bp::schedule::Batch;
 using bp::schedule::Compile;
 using bp::schedule::Continuation;
 using bp::schedule::NaiveParallelScheduler;
-using bp::schedule::ParallelCoroScheduler;
 using bp::schedule::OpOutput;
 using bp::schedule::OpResult;
+using bp::schedule::ParallelCoroScheduler;
 using bp::schedule::Pipeline;
 using bp::schedule::PipelineChannel;
 using bp::schedule::PipelineDrain;
@@ -57,14 +58,10 @@ using bp::schedule::PipelineSource;
 using bp::schedule::PipeOp;
 using bp::schedule::Result;
 using bp::schedule::Resumer;
+using bp::schedule::SequentialCoroScheduler;
 using bp::schedule::SinkOp;
 using bp::schedule::SourceOp;
 using bp::schedule::Status;
-using bp::schedule::detail::ConditionalAwaiter;
-using bp::schedule::detail::CoroAwaiter;
-using bp::schedule::detail::FutureAwaiter;
-using bp::schedule::detail::SingleThreadAwaiter;
-using bp::schedule::SequentialCoroScheduler;
 using bp::schedule::Task;
 using bp::schedule::TaskContext;
 using bp::schedule::TaskGroup;
@@ -73,6 +70,10 @@ using bp::schedule::TaskId;
 using bp::schedule::TaskStatus;
 using bp::schedule::ThreadId;
 using bp::schedule::Traits;
+using bp::schedule::detail::ConditionalAwaiter;
+using bp::schedule::detail::CoroAwaiter;
+using bp::schedule::detail::FutureAwaiter;
+using bp::schedule::detail::SingleThreadAwaiter;
 
 namespace {
 
@@ -395,7 +396,7 @@ class ScriptedPipe final : public PipeOp {
     }
   }
 
-  OpResult ExecuteStep(const TaskContext& task_ctx, ThreadId tid, std::string method,
+  OpResult ExecuteStep(const TaskContext& task_ctx, ThreadId /*tid*/, std::string method,
                        Step step, std::optional<Batch> input) {
     if (step.kind == Step::Kind::ERROR) {
       traces_->push_back(
@@ -522,12 +523,16 @@ class ScriptedSink final : public SinkOp {
 using PipelineExec = bp::PipelineExec<Traits>;
 
 struct LegacyPipeExecRunner {
+  static constexpr const char* kName = "PipeExec";
+
   static TaskGroup MakeTaskGroup(const PipelineExec& exec, std::size_t idx) {
     return exec.Pipelinexes()[idx].PipeExec().TaskGroup();
   }
 };
 
 struct CoroPipeExecRunner {
+  static constexpr const char* kName = "PipeExecCoro";
+
   static TaskGroup MakeTaskGroup(const PipelineExec& exec, std::size_t idx) {
     return exec.Pipelinexes()[idx].PipeExecCoro().TaskGroup();
   }
@@ -558,9 +563,7 @@ class PipeExecTest : public ::testing::Test {
  public:
   using Scheduler = typename Param::Scheduler;
 
-  PipeExecTest() {
-    task_ctx_ = scheduler_.MakeTaskContext();
-  }
+  PipeExecTest() { task_ctx_ = scheduler_.MakeTaskContext(); }
 
  private:
  protected:
@@ -600,7 +603,8 @@ class PipeExecTest : public ::testing::Test {
     return RunToDone(group, exec, idx, statuses);
   }
 
-  std::shared_ptr<AutoResumeState> auto_resume_state_ = std::make_shared<AutoResumeState>();
+  std::shared_ptr<AutoResumeState> auto_resume_state_ =
+      std::make_shared<AutoResumeState>();
   Scheduler scheduler_;
   TaskContext task_ctx_;
 
@@ -624,7 +628,29 @@ class PipeExecTest : public ::testing::Test {
   }
 };
 
-TYPED_TEST_SUITE(PipeExecTest, PipeExecTestTypes);
+/// Names each typed test after its runtime and scheduler, as in
+/// `PipeExecTest/PipeExecCoro_AsyncDualPool.X`, so that a filter can select them (the
+/// sanitizer CI does).
+struct PipeExecTestNames {
+  template <typename Param>
+  static std::string GetName(int) {
+    using Scheduler = typename Param::Scheduler;
+    std::string scheduler;
+    if constexpr (std::is_same_v<Scheduler, AsyncDualPoolScheduler>) {
+      scheduler = "AsyncDualPool";
+    } else if constexpr (std::is_same_v<Scheduler, NaiveParallelScheduler>) {
+      scheduler = "NaiveParallel";
+    } else if constexpr (std::is_same_v<Scheduler, ParallelCoroScheduler>) {
+      scheduler = "ParallelCoro";
+    } else {
+      static_assert(std::is_same_v<Scheduler, SequentialCoroScheduler>);
+      scheduler = "SequentialCoro";
+    }
+    return std::string(Param::Runner::kName) + "_" + scheduler;
+  }
+};
+
+TYPED_TEST_SUITE(PipeExecTest, PipeExecTestTypes, PipeExecTestNames);
 
 TYPED_TEST(PipeExecTest, EmptySourceFinishesWithoutCallingSink) {
   std::vector<Trace> traces;
@@ -725,6 +751,135 @@ TYPED_TEST(PipeExecTest, TwoSourceOneNotReady) {
   EXPECT_EQ(traces[2], (Trace{"Source1", "Source", std::nullopt, "FINISHED"}));
 }
 
+TYPED_TEST(PipeExecTest, YieldedChannelResumesBeforeAnEarlierReadyChannel) {
+  std::vector<Trace> traces;
+
+  ScriptedSource earlier("Earlier",
+                         {{BlockedStep(), OutputStep(OpOutput::SourcePipeHasMore(B(2))),
+                           OutputStep(OpOutput::Finished())}},
+                         &traces);
+  ScriptedSource later(
+      "Later",
+      {{OutputStep(OpOutput::SourcePipeHasMore(B(1))), OutputStep(OpOutput::Finished())}},
+      &traces);
+  ScriptedPipe pipe(
+      "Pipe",
+      {{OutputStep(OpOutput::PipeYield(), std::optional<std::optional<Batch>>(B(1))),
+        OutputStep(OpOutput::PipeYieldBack(),
+                   std::optional<std::optional<Batch>>(std::nullopt)),
+        OutputStep(OpOutput::PipeEven(B(1)),
+                   std::optional<std::optional<Batch>>(std::nullopt))}},
+      {}, &traces);
+  ScriptedSink sink("Sink",
+                    {{OutputStep(OpOutput::PipeSinkNeedsMore(),
+                                 std::optional<std::optional<Batch>>(B(2))),
+                      OutputStep(OpOutput::PipeSinkNeedsMore(),
+                                 std::optional<std::optional<Batch>>(B(1)))}},
+                    &traces);
+
+  Pipeline pipeline(
+      "P", {PipelineChannel{&earlier, {}}, PipelineChannel{&later, {&pipe}}}, &sink);
+  auto exec = Compile(pipeline, /*dop=*/1);
+  auto group = TypeParam::MakeTaskGroup(exec, 0);
+
+  // Capture the resumer the blocked source creates so the test can resume it while
+  // the other channel is mid-yield.
+  std::vector<std::shared_ptr<Resumer>> created;
+  TaskContext ctx = this->task_ctx_;
+  ctx.resumer_factory =
+      [&created,
+       base = this->task_ctx_.resumer_factory]() -> Result<std::shared_ptr<Resumer>> {
+    auto resumer_r = base();
+    if (resumer_r.ok()) {
+      created.push_back(*resumer_r);
+    }
+    return resumer_r;
+  };
+
+  auto status_r = group.Task()(ctx, 0);
+  ASSERT_TRUE(status_r.ok());
+  ASSERT_TRUE(status_r->IsYield());
+  ASSERT_EQ(created.size(), 1u);
+  created[0]->Resume();
+
+  // The yield-back step belongs to the yielding channel, even though the earlier
+  // channel is runnable again.
+  status_r = group.Task()(ctx, 0);
+  ASSERT_TRUE(status_r.ok());
+  ASSERT_TRUE(status_r->IsContinue());
+  ASSERT_EQ(traces.size(), 4u);
+  EXPECT_EQ(traces[0], (Trace{"Earlier", "Source", std::nullopt, "BLOCKED"}));
+  EXPECT_EQ(traces[1], (Trace{"Later", "Source", std::nullopt, "SOURCE_PIPE_HAS_MORE"}));
+  EXPECT_EQ(traces[2], (Trace{"Pipe", "Pipe", B(1), "PIPE_YIELD"}));
+  EXPECT_EQ(traces[3], (Trace{"Pipe", "Pipe", std::nullopt, "PIPE_YIELD_BACK"}));
+
+  for (int i = 0; i < 16; ++i) {
+    status_r = group.Task()(ctx, 0);
+    ASSERT_TRUE(status_r.ok());
+    if (status_r->IsFinished()) {
+      break;
+    }
+    ASSERT_TRUE(status_r->IsContinue()) << status_r->ToString();
+  }
+  ASSERT_TRUE(status_r->IsFinished());
+}
+
+namespace {
+
+/// Records the `int` query context visible to every Source() call.
+class ContextRecordingSource final : public SourceOp {
+ public:
+  explicit ContextRecordingSource(std::vector<int>* seen)
+      : SourceOp("ContextRecordingSource"), seen_(seen) {}
+
+  PipelineSource Source() override {
+    return [this](const TaskContext& task_ctx, ThreadId) -> OpResult {
+      seen_->push_back(*task_ctx.ContextAs<int>());
+      if (seen_->size() < 3) {
+        return OpOutput::SourcePipeHasMore(B(static_cast<int>(seen_->size())));
+      }
+      return OpOutput::Finished();
+    };
+  }
+  std::vector<TaskGroup> Frontend() override { return {}; }
+  std::optional<TaskGroup> Backend() override { return std::nullopt; }
+
+ private:
+  std::vector<int>* seen_;
+};
+
+}  // namespace
+
+TYPED_TEST(PipeExecTest, EachCallUsesTheTaskContextItWasGiven) {
+  std::vector<Trace> traces;
+  std::vector<int> seen;
+  ContextRecordingSource source(&seen);
+  ScriptedSink sink("Sink",
+                    {{OutputStep(OpOutput::PipeSinkNeedsMore()),
+                      OutputStep(OpOutput::PipeSinkNeedsMore())}},
+                    &traces);
+  Pipeline pipeline("P", {PipelineChannel{&source, {}}}, &sink);
+  auto exec = Compile(pipeline, /*dop=*/1);
+  auto group = TypeParam::MakeTaskGroup(exec, 0);
+
+  // Every call gets a distinct TaskContext object, as with a scheduler that builds
+  // contexts on the fly. (They are all kept alive so that a runtime holding on to the
+  // first context reads stale-but-valid memory and the assertion below catches it.)
+  std::vector<int> query_contexts = {10, 20, 30, 40};
+  std::vector<std::unique_ptr<TaskContext>> contexts;
+  for (std::size_t call = 0; call < query_contexts.size(); ++call) {
+    contexts.push_back(std::make_unique<TaskContext>(this->task_ctx_));
+    contexts.back()->context = &query_contexts[call];
+    auto status_r = group.Task()(*contexts.back(), 0);
+    ASSERT_TRUE(status_r.ok());
+    if (status_r->IsFinished()) {
+      break;
+    }
+  }
+
+  EXPECT_EQ(seen, (std::vector<int>{10, 20, 30}));
+}
+
 TYPED_TEST(PipeExecTest, OnePass) {
   std::vector<Trace> traces;
 
@@ -758,13 +913,13 @@ TYPED_TEST(PipeExecTest, OnePass) {
 TYPED_TEST(PipeExecTest, OnePassDirectFinish) {
   std::vector<Trace> traces;
 
-  ScriptedSource source(
-      "Source", {{OutputStep(OpOutput::Finished(std::optional<Batch>(B(1))))}}, &traces,
-      this->auto_resume_state_);
+  ScriptedSource source("Source",
+                        {{OutputStep(OpOutput::Finished(std::optional<Batch>(B(1))))}},
+                        &traces, this->auto_resume_state_);
 
-  ScriptedSink sink(
-      "Sink", {{OutputStep(OpOutput::PipeSinkNeedsMore(), ExpectInput(B(1)))}}, &traces,
-      this->auto_resume_state_);
+  ScriptedSink sink("Sink",
+                    {{OutputStep(OpOutput::PipeSinkNeedsMore(), ExpectInput(B(1)))}},
+                    &traces, this->auto_resume_state_);
 
   Pipeline pipeline("P", {PipelineChannel{&source, {}}}, &sink);
   auto exec = Compile(pipeline, /*dop=*/1);
@@ -794,9 +949,9 @@ TYPED_TEST(PipeExecTest, OnePassWithPipe) {
       "Pipe", {{OutputStep(OpOutput::PipeEven(/*batch=*/B(10)), ExpectInput(B(1)))}},
       /*drain_steps=*/{}, &traces, /*implicit_source=*/nullptr, this->auto_resume_state_);
 
-  ScriptedSink sink(
-      "Sink", {{OutputStep(OpOutput::PipeSinkNeedsMore(), ExpectInput(B(10)))}}, &traces,
-      this->auto_resume_state_);
+  ScriptedSink sink("Sink",
+                    {{OutputStep(OpOutput::PipeSinkNeedsMore(), ExpectInput(B(10)))}},
+                    &traces, this->auto_resume_state_);
 
   Pipeline pipeline("P", {PipelineChannel{&source, {&pipe}}}, &sink);
   auto exec = Compile(pipeline, /*dop=*/1);
@@ -1139,9 +1294,9 @@ TYPED_TEST(PipeExecTest, ImplicitSource) {
       &traces, this->auto_resume_state_);
   auto* implicit_source = implicit_source_up.get();
 
-  ScriptedSource source(
-      "Source", {{OutputStep(OpOutput::Finished(std::optional<Batch>(B(1))))}}, &traces,
-      this->auto_resume_state_);
+  ScriptedSource source("Source",
+                        {{OutputStep(OpOutput::Finished(std::optional<Batch>(B(1))))}},
+                        &traces, this->auto_resume_state_);
 
   ScriptedPipe pipe(
       "Pipe", {{OutputStep(OpOutput::PipeEven(/*batch=*/B(10)), ExpectInput(B(1)))}},
@@ -1476,9 +1631,9 @@ TYPED_TEST(PipeExecTest, DirectSourceError) {
 TYPED_TEST(PipeExecTest, SourceErrorAfterBlocked) {
   std::vector<Trace> traces;
 
-  ScriptedSource source(
-      "Source", {{BlockedStep(), ErrorStep(Status::UnknownError("42"))}}, &traces,
-      this->auto_resume_state_);
+  ScriptedSource source("Source",
+                        {{BlockedStep(), ErrorStep(Status::UnknownError("42"))}}, &traces,
+                        this->auto_resume_state_);
   ScriptedPipe pipe("Pipe", {{}} /*unused*/, /*drain_steps=*/{}, &traces,
                     /*implicit_source=*/nullptr, this->auto_resume_state_);
   ScriptedSink sink("Sink", {{}}, &traces, this->auto_resume_state_);
@@ -1505,9 +1660,9 @@ TYPED_TEST(PipeExecTest, SourceError) {
                           ErrorStep(Status::UnknownError("42"))}},
                         &traces, this->auto_resume_state_);
 
-  ScriptedSink sink(
-      "Sink", {{OutputStep(OpOutput::PipeSinkNeedsMore(), ExpectInput(B(1)))}}, &traces,
-      this->auto_resume_state_);
+  ScriptedSink sink("Sink",
+                    {{OutputStep(OpOutput::PipeSinkNeedsMore(), ExpectInput(B(1)))}},
+                    &traces, this->auto_resume_state_);
 
   Pipeline pipeline("P", {PipelineChannel{&source, {}}}, &sink);
   auto exec = Compile(pipeline, /*dop=*/1);
@@ -1526,9 +1681,9 @@ TYPED_TEST(PipeExecTest, SourceError) {
 TYPED_TEST(PipeExecTest, PipeError) {
   std::vector<Trace> traces;
 
-  ScriptedSource source(
-      "Source", {{OutputStep(OpOutput::SourcePipeHasMore(/*batch=*/B(1)))}}, &traces,
-      this->auto_resume_state_);
+  ScriptedSource source("Source",
+                        {{OutputStep(OpOutput::SourcePipeHasMore(/*batch=*/B(1)))}},
+                        &traces, this->auto_resume_state_);
 
   ScriptedPipe pipe("Pipe", {{ErrorStep(Status::UnknownError("42"), ExpectInput(B(1)))}},
                     /*drain_steps=*/{}, &traces, /*implicit_source=*/nullptr,
@@ -1564,9 +1719,9 @@ TYPED_TEST(PipeExecTest, PipeErrorAfterEven) {
                     /*drain_steps=*/{}, &traces, /*implicit_source=*/nullptr,
                     this->auto_resume_state_);
 
-  ScriptedSink sink(
-      "Sink", {{OutputStep(OpOutput::PipeSinkNeedsMore(), ExpectInput(B(10)))}}, &traces,
-      this->auto_resume_state_);
+  ScriptedSink sink("Sink",
+                    {{OutputStep(OpOutput::PipeSinkNeedsMore(), ExpectInput(B(10)))}},
+                    &traces, this->auto_resume_state_);
 
   Pipeline pipeline("P", {PipelineChannel{&source, {&pipe}}}, &sink);
   auto exec = Compile(pipeline, /*dop=*/1);
@@ -1615,9 +1770,9 @@ TYPED_TEST(PipeExecTest, PipeErrorAfterNeedsMore) {
 TYPED_TEST(PipeExecTest, PipeErrorAfterHasMore) {
   std::vector<Trace> traces;
 
-  ScriptedSource source(
-      "Source", {{OutputStep(OpOutput::SourcePipeHasMore(/*batch=*/B(1)))}}, &traces,
-      this->auto_resume_state_);
+  ScriptedSource source("Source",
+                        {{OutputStep(OpOutput::SourcePipeHasMore(/*batch=*/B(1)))}},
+                        &traces, this->auto_resume_state_);
 
   ScriptedPipe pipe(
       "Pipe",
@@ -1625,9 +1780,9 @@ TYPED_TEST(PipeExecTest, PipeErrorAfterHasMore) {
         ErrorStep(Status::UnknownError("42"), ExpectInput(std::nullopt))}},
       /*drain_steps=*/{}, &traces, /*implicit_source=*/nullptr, this->auto_resume_state_);
 
-  ScriptedSink sink(
-      "Sink", {{OutputStep(OpOutput::PipeSinkNeedsMore(), ExpectInput(B(10)))}}, &traces,
-      this->auto_resume_state_);
+  ScriptedSink sink("Sink",
+                    {{OutputStep(OpOutput::PipeSinkNeedsMore(), ExpectInput(B(10)))}},
+                    &traces, this->auto_resume_state_);
 
   Pipeline pipeline("P", {PipelineChannel{&source, {&pipe}}}, &sink);
   auto exec = Compile(pipeline, /*dop=*/1);
@@ -1646,9 +1801,9 @@ TYPED_TEST(PipeExecTest, PipeErrorAfterHasMore) {
 TYPED_TEST(PipeExecTest, PipeErrorAfterYieldBack) {
   std::vector<Trace> traces;
 
-  ScriptedSource source(
-      "Source", {{OutputStep(OpOutput::SourcePipeHasMore(/*batch=*/B(1)))}}, &traces,
-      this->auto_resume_state_);
+  ScriptedSource source("Source",
+                        {{OutputStep(OpOutput::SourcePipeHasMore(/*batch=*/B(1)))}},
+                        &traces, this->auto_resume_state_);
 
   ScriptedPipe pipe("Pipe",
                     {{OutputStep(OpOutput::PipeYield(), ExpectInput(B(1))),
@@ -1676,9 +1831,9 @@ TYPED_TEST(PipeExecTest, PipeErrorAfterYieldBack) {
 TYPED_TEST(PipeExecTest, PipeErrorAfterBlocked) {
   std::vector<Trace> traces;
 
-  ScriptedSource source(
-      "Source", {{OutputStep(OpOutput::SourcePipeHasMore(/*batch=*/B(1)))}}, &traces,
-      this->auto_resume_state_);
+  ScriptedSource source("Source",
+                        {{OutputStep(OpOutput::SourcePipeHasMore(/*batch=*/B(1)))}},
+                        &traces, this->auto_resume_state_);
 
   ScriptedPipe pipe("Pipe",
                     {{BlockedStep(ExpectInput(B(1))),
@@ -1739,9 +1894,9 @@ TYPED_TEST(PipeExecTest, DrainErrorAfterHasMore) {
                       ErrorStep(Status::UnknownError("42"))}},
                     &traces, /*implicit_source=*/nullptr, this->auto_resume_state_);
 
-  ScriptedSink sink(
-      "Sink", {{OutputStep(OpOutput::PipeSinkNeedsMore(), ExpectInput(B(1)))}}, &traces,
-      this->auto_resume_state_);
+  ScriptedSink sink("Sink",
+                    {{OutputStep(OpOutput::PipeSinkNeedsMore(), ExpectInput(B(1)))}},
+                    &traces, this->auto_resume_state_);
 
   Pipeline pipeline("P", {PipelineChannel{&source, {&pipe}}}, &sink);
   auto exec = Compile(pipeline, /*dop=*/1);
@@ -1814,9 +1969,9 @@ TYPED_TEST(PipeExecTest, DrainErrorAfterBlocked) {
 TYPED_TEST(PipeExecTest, SinkError) {
   std::vector<Trace> traces;
 
-  ScriptedSource source(
-      "Source", {{OutputStep(OpOutput::SourcePipeHasMore(/*batch=*/B(1)))}}, &traces,
-      this->auto_resume_state_);
+  ScriptedSource source("Source",
+                        {{OutputStep(OpOutput::SourcePipeHasMore(/*batch=*/B(1)))}},
+                        &traces, this->auto_resume_state_);
   ScriptedPipe pipe(
       "Pipe", {{OutputStep(OpOutput::PipeEven(/*batch=*/B(10)), ExpectInput(B(1)))}},
       /*drain_steps=*/{}, &traces, /*implicit_source=*/nullptr, this->auto_resume_state_);
@@ -1871,9 +2026,9 @@ TYPED_TEST(PipeExecTest, SinkErrorAfterNeedsMore) {
 TYPED_TEST(PipeExecTest, SinkErrorAfterBlocked) {
   std::vector<Trace> traces;
 
-  ScriptedSource source(
-      "Source", {{OutputStep(OpOutput::SourcePipeHasMore(/*batch=*/B(1)))}}, &traces,
-      this->auto_resume_state_);
+  ScriptedSource source("Source",
+                        {{OutputStep(OpOutput::SourcePipeHasMore(/*batch=*/B(1)))}},
+                        &traces, this->auto_resume_state_);
   ScriptedPipe pipe(
       "Pipe", {{OutputStep(OpOutput::PipeEven(/*batch=*/B(10)), ExpectInput(B(1)))}},
       /*drain_steps=*/{}, &traces, /*implicit_source=*/nullptr, this->auto_resume_state_);

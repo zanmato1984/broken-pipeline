@@ -35,6 +35,7 @@ find_package(glog CONFIG REQUIRED)
 
 add_library(broken_pipeline_schedule
   async_dual_pool_scheduler.cpp
+  cancel_on_drop.cpp
   conditional_awaiter.cpp
   coro_awaiter.cpp
   future_awaiter.cpp
@@ -42,7 +43,6 @@ add_library(broken_pipeline_schedule
   parallel_coro_scheduler.cpp
   sequential_coro_scheduler.cpp
   single_thread_awaiter.cpp
-  single_thread_resumer.cpp
 )
 add_library(broken_pipeline::schedule ALIAS broken_pipeline_schedule)
 

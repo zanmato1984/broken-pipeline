@@ -33,8 +33,9 @@
 namespace bp::schedule::detail {
 
 /// @brief Awaiter that schedules continuation on a single-threaded coroutine engine.
-class SingleThreadAwaiter final : public Awaiter,
-                                  public std::enable_shared_from_this<SingleThreadAwaiter> {
+class SingleThreadAwaiter final
+    : public Awaiter,
+      public std::enable_shared_from_this<SingleThreadAwaiter> {
  public:
   using ScheduleFn = std::function<void(std::coroutine_handle<>)>;
 
@@ -67,6 +68,12 @@ class SingleThreadAwaiter final : public Awaiter,
 
   void NotifyReady();
 
+  /// @brief Makes the awaiter ready regardless of its resumers.
+  ///
+  /// Schedulers call it to wake a task whose group was cancelled. Idempotent, and a
+  /// no-op once the awaiter is ready.
+  void Interrupt();
+
  private:
   struct ContinuationRecord {
     std::coroutine_handle<> continuation;
@@ -75,6 +82,7 @@ class SingleThreadAwaiter final : public Awaiter,
 
   bool IsReady() const noexcept;
   bool Suspend(ScheduleFn schedule, std::coroutine_handle<> continuation);
+  void ScheduleContinuationLocked(std::unique_lock<std::mutex>& lock);
 
   std::size_t num_readies_;
   std::vector<std::shared_ptr<Resumer>> resumers_;
@@ -83,6 +91,7 @@ class SingleThreadAwaiter final : public Awaiter,
   std::size_t readies_{0};
   std::optional<ContinuationRecord> record_;
   bool scheduled_{false};
+  bool interrupted_{false};
 };
 
 }  // namespace bp::schedule::detail

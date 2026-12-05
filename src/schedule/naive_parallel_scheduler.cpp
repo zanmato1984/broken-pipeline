@@ -14,7 +14,8 @@
 
 #include <broken_pipeline/schedule/naive_parallel_scheduler.h>
 
-#include <cassert>
+#include <broken_pipeline/schedule/detail/task_group_runtime.h>
+
 #include <future>
 #include <utility>
 
@@ -26,122 +27,125 @@ TaskContext NaiveParallelScheduler::MakeTaskContext(const void* context) const {
   task_ctx.resumer_factory = []() -> Result<std::shared_ptr<Resumer>> {
     return std::make_shared<detail::CallbackResumer>();
   };
-  task_ctx.awaiter_factory =
-      [](std::vector<std::shared_ptr<Resumer>> resumers) -> Result<std::shared_ptr<Awaiter>> {
+  task_ctx.awaiter_factory = [](std::vector<std::shared_ptr<Resumer>> resumers)
+      -> Result<std::shared_ptr<Awaiter>> {
     ARROW_ASSIGN_OR_RAISE(auto awaiter,
-                          detail::ConditionalAwaiter::MakeConditionalAwaiter(/*num_readies=*/1,
-                                                                             std::move(resumers)));
+                          detail::ConditionalAwaiter::MakeConditionalAwaiter(
+                              /*num_readies=*/1, std::move(resumers)));
     return std::static_pointer_cast<Awaiter>(std::move(awaiter));
   };
   return task_ctx;
 }
 
-NaiveParallelScheduler::ConcreteTask NaiveParallelScheduler::MakeTask(
-    const Task& task, const TaskContext& task_ctx, TaskId task_id,
-    std::shared_ptr<std::vector<TaskStatus>> status_log) const {
-  return std::async(std::launch::async,
-                    [this, task, task_ctx, task_id,
-                     status_log = std::move(status_log)]() -> Result<TaskStatus> {
-                      Result<TaskStatus> result = TaskStatus::Continue();
-                      while (result.ok() && !result->IsFinished() &&
-                             !result->IsCancelled()) {
-                        if (result->IsBlocked()) {
-                          auto awaiter =
-                              std::dynamic_pointer_cast<detail::ConditionalAwaiter>(
-                                  result->GetAwaiter());
-                          if (!awaiter) {
-                            assert(false &&
-                                   "NaiveParallelScheduler expects awaiter type detail::ConditionalAwaiter");
-                            return Status::Invalid(
-                                "NaiveParallelScheduler: unexpected awaiter type");
-                          }
-                          awaiter->Wait();
-                        }
+namespace {
 
-                        result = task(task_ctx, task_id);
-                        if (result.ok() && status_log != nullptr) {
-                          status_log->push_back(result.ValueOrDie());
-                        }
-                      }
-                      return result;
-                    });
+/// Runs task instance `task_id` to completion on the calling thread.
+Result<TaskStatus> RunTask(const Task& task, const TaskContext& task_ctx, TaskId task_id,
+                           std::vector<TaskStatus>* status_log,
+                           detail::GroupCancellation& cancellation) {
+  Result<TaskStatus> result = TaskStatus::Continue();
+  while (true) {
+    if (result->IsBlocked()) {
+      auto awaiter =
+          std::dynamic_pointer_cast<detail::ConditionalAwaiter>(result->GetAwaiter());
+      if (awaiter == nullptr) {
+        cancellation.Fail(task_id);
+        return Status::Invalid(
+            "NaiveParallelScheduler expects awaiter type detail::ConditionalAwaiter");
+      }
+      if (cancellation.Park(task_id, [awaiter]() { awaiter->Interrupt(); })) {
+        awaiter->Wait();
+        cancellation.Unpark(task_id);
+      }
+    }
+    if (cancellation.IsCancelled()) {
+      return TaskStatus::Cancelled();
+    }
+
+    result = detail::InvokeTask(task, task_ctx, task_id);
+    if (!result.ok()) {
+      cancellation.Fail(task_id);
+      return result;
+    }
+    if (status_log != nullptr) {
+      status_log->push_back(*result);
+    }
+    if (result->IsFinished() || result->IsCancelled()) {
+      return result;
+    }
+  }
 }
 
+}  // namespace
+
 NaiveParallelScheduler::TaskGroupHandle NaiveParallelScheduler::ScheduleTaskGroup(
-    const TaskGroup& group, TaskContext task_ctx, std::vector<TaskStatus>* statuses) const {
+    const TaskGroup& group, TaskContext task_ctx,
+    std::vector<TaskStatus>* statuses) const {
   auto statuses_shared =
-      statuses != nullptr ? std::shared_ptr<std::vector<TaskStatus>>(statuses, [](auto*) {})
-                          : std::make_shared<std::vector<TaskStatus>>();
+      statuses != nullptr
+          ? std::shared_ptr<std::vector<TaskStatus>>(statuses, [](auto*) {})
+          : std::make_shared<std::vector<TaskStatus>>();
 
-  const auto& task = group.Task();
   const auto num_tasks = group.NumTasks();
-  const auto& cont = group.Continuation();
-
+  auto cancellation = std::make_shared<detail::GroupCancellation>(num_tasks);
   std::vector<std::shared_ptr<std::vector<TaskStatus>>> task_statuses;
+  std::vector<std::future<Result<TaskStatus>>> tasks;
   task_statuses.reserve(num_tasks);
-  for (std::size_t i = 0; i < num_tasks; ++i) {
-    task_statuses.push_back(std::make_shared<std::vector<TaskStatus>>());
-  }
-
-  std::vector<ConcreteTask> tasks;
   tasks.reserve(num_tasks);
-  for (std::size_t i = 0; i < num_tasks; ++i) {
-    tasks.push_back(MakeTask(task, task_ctx, i, task_statuses[i]));
+  for (TaskId task_id = 0; task_id < num_tasks; ++task_id) {
+    // Statuses are recorded only on request: a long-running group would otherwise keep
+    // every step's status (and awaiter) until it finishes.
+    auto status_log =
+        statuses != nullptr ? std::make_shared<std::vector<TaskStatus>>() : nullptr;
+    task_statuses.push_back(status_log);
+    tasks.push_back(std::async(std::launch::async, [task = group.Task(), task_ctx,
+                                                    task_id, status_log, cancellation]() {
+      return RunTask(task, task_ctx, task_id, status_log.get(), *cancellation);
+    }));
   }
 
-  auto fut = std::async(std::launch::async,
-                        [tasks = std::move(tasks), cont, task_ctx,
-                         statuses = statuses_shared,
-                         task_statuses = std::move(task_statuses)]() mutable
-                            -> Result<TaskStatus> {
-                          bool any_cancelled = false;
-                          bool has_error = false;
-                          Status error_status = Status::OK();
-                          for (auto& t : tasks) {
-                            auto r = t.get();
-                            if (!r.ok()) {
-                              if (!has_error) {
-                                has_error = true;
-                                error_status = r.status();
-                              }
-                              continue;
-                            }
-                            if (r->IsCancelled()) {
-                              any_cancelled = true;
-                            }
-                          }
+  auto fut = std::async(
+      std::launch::async,
+      [tasks = std::move(tasks), cont = group.Continuation(), task_ctx,
+       statuses = statuses_shared, task_statuses = std::move(task_statuses),
+       cancellation]() mutable -> Result<TaskStatus> {
+        std::vector<Result<TaskStatus>> results;
+        results.reserve(tasks.size());
+        for (auto& task : tasks) {
+          results.push_back(task.get());
+        }
+        return detail::FinishTaskGroup(results, cont, task_ctx, task_statuses,
+                                       statuses.get(), cancellation->FirstFailure());
+      });
 
-                          if (statuses != nullptr) {
-                            for (const auto& per_task : task_statuses) {
-                              if (per_task != nullptr) {
-                                statuses->insert(statuses->end(), per_task->begin(),
-                                                 per_task->end());
-                              }
-                            }
-                          }
-
-                          if (has_error) {
-                            return error_status;
-                          }
-                          if (any_cancelled) {
-                            return TaskStatus::Cancelled();
-                          }
-                          if (cont.has_value()) {
-                            return cont.value()(task_ctx);
-                          }
-                          return TaskStatus::Finished();
-                        });
-
-  return TaskGroupHandle{std::move(fut), std::move(statuses_shared)};
+  return TaskGroupHandle{std::move(fut), std::move(statuses_shared), cancellation,
+                         detail::CancelOnDrop(cancellation)};
 }
 
 Result<TaskStatus> NaiveParallelScheduler::WaitTaskGroup(TaskGroupHandle& handle) const {
+  if (!handle.future.valid()) {
+    return Status::Invalid(
+        "NaiveParallelScheduler: the task group was waited for already");
+  }
   return handle.future.get();
 }
 
-Result<TaskStatus> NaiveParallelScheduler::ScheduleAndWait(const TaskGroup& group,
-                                                           const void* context,
-                                                           std::vector<TaskStatus>* statuses) const {
+void NaiveParallelScheduler::CancelTaskGroup(const TaskGroupHandle& handle) const {
+  if (handle.cancellation != nullptr) {
+    handle.cancellation->Cancel();
+  }
+}
+
+void NaiveParallelScheduler::OnFirstFailure(const TaskGroupHandle& handle,
+                                            std::function<void()> hook) const {
+  if (handle.cancellation != nullptr) {
+    handle.cancellation->OnFirstFailure(std::move(hook));
+  }
+}
+
+Result<TaskStatus> NaiveParallelScheduler::ScheduleAndWait(
+    const TaskGroup& group, const void* context,
+    std::vector<TaskStatus>* statuses) const {
   auto task_ctx = MakeTaskContext(context);
   auto handle = ScheduleTaskGroup(group, std::move(task_ctx), statuses);
   return WaitTaskGroup(handle);

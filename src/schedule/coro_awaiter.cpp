@@ -31,7 +31,8 @@ CoroAwaiter::~CoroAwaiter() {
 }
 
 bool CoroAwaiter::IsReady() const noexcept {
-  return readies_.load(std::memory_order_acquire) >= num_readies_;
+  return readies_.load(std::memory_order_acquire) >= num_readies_ ||
+         interrupted_.load(std::memory_order_acquire);
 }
 
 bool CoroAwaiter::Suspend(ScheduleFn schedule, std::coroutine_handle<> continuation) {
@@ -57,7 +58,17 @@ void CoroAwaiter::NotifyReady() {
   if (new_readies < num_readies_) {
     return;
   }
+  ScheduleContinuation();
+}
 
+void CoroAwaiter::Interrupt() {
+  interrupted_.store(true, std::memory_order_release);
+  ScheduleContinuation();
+}
+
+void CoroAwaiter::ScheduleContinuation() {
+  // Whoever swaps in the sentinel first owns the continuation: readiness and
+  // interruption never schedule it twice.
   auto* rec = record_.exchange(kScheduledSentinel(), std::memory_order_acq_rel);
   if (rec == nullptr || rec == kScheduledSentinel()) {
     return;
@@ -86,10 +97,19 @@ Result<std::shared_ptr<CoroAwaiter>> CoroAwaiter::MakeCoroAwaiter(
   for (auto& resumer : awaiter->resumers_) {
     auto casted = std::dynamic_pointer_cast<CoroResumer>(resumer);
     if (casted == nullptr) {
-      assert(false && "CoroAwaiter expects resumer type CoroResumer");
       return Status::Invalid("CoroAwaiter: unexpected resumer type");
     }
-    casted->AddCallback([awaiter]() { awaiter->NotifyReady(); });
+    // Weak: resumers must not keep their awaiter alive (that would be a cycle, leaked
+    // whenever a resumer never fires). Whoever waits on the awaiter owns it. The
+    // awaiter is also the callback's owner, so the resumer drops the callback once the
+    // awaiter is gone.
+    casted->AddCallback(
+        [weak = std::weak_ptr<CoroAwaiter>(awaiter)]() {
+          if (auto awaiter = weak.lock()) {
+            awaiter->NotifyReady();
+          }
+        },
+        awaiter);
   }
   return awaiter;
 }

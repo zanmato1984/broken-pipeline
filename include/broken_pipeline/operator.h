@@ -71,10 +71,8 @@ class OpOutput {
     /// @brief Downstream needs more input; no output was produced.
     ///
     /// For a `Pipe`, this means: stop pushing downstream and continue by obtaining
-    /// another
-    /// upstream batch (for example, by invoking the upstream source or upstream pipe in
-    /// the
-    /// runtime's state machine).
+    /// another upstream batch (for example, by invoking the upstream source or upstream
+    /// pipe in the runtime's state machine).
     /// For a `Sink`, this is the "normal" successful consume result.
     PIPE_SINK_NEEDS_MORE,
     /// @brief Produced one output batch and does not require a follow-up re-entry.
@@ -96,13 +94,16 @@ class OpOutput {
     /// @brief Yield-back handshake signal for a previously yielded operator.
     ///
     /// A common interpretation is: the yield-required long synchronous step (often
-    /// IO-heavy,
-    /// such as spilling) has completed, and subsequent work should be scheduled back to a
-    /// CPU-oriented pool.
+    /// IO-heavy, such as spilling) has completed, and subsequent work should be
+    /// scheduled back to a CPU-oriented pool.
     PIPE_YIELD_BACK,
     /// @brief Stream finished; may carry a final output batch.
     FINISHED,
     /// @brief Cancelled (usually due to error in a sibling task).
+    ///
+    /// Reported by the runtimes, never by operators: an operator that returns it breaks
+    /// the protocol (see `Traits::ProtocolError`). To stop a whole run, a host cancels
+    /// it instead (for example with `bp::schedule::CancellationToken`).
     CANCELLED,
   };
 
@@ -262,8 +263,10 @@ class SourceOp {
   const std::string& Name() const noexcept { return name_; }
 
   virtual PipelineSource<Traits> Source() = 0;
-  virtual std::vector<TaskGroup<Traits>> Frontend() = 0;
-  virtual std::optional<TaskGroup<Traits>> Backend() = 0;
+  /// Defaults to no frontend task groups.
+  virtual std::vector<TaskGroup<Traits>> Frontend() { return {}; }
+  /// Defaults to no backend task group.
+  virtual std::optional<TaskGroup<Traits>> Backend() { return std::nullopt; }
 
  private:
   std::string name_;
@@ -283,9 +286,13 @@ class SourceOp {
 ///
 /// Example:
 /// - A right outer join hash probe may need a post-probe scan phase of the build-side
-/// hash
-///   table to emit unmatched rows. Representing that scan phase as an implicit source
-///   makes it a separate downstream pipelinexe.
+///   hash table to emit unmatched rows. Representing that scan phase as an implicit
+///   source makes it a separate downstream pipelinexe.
+///
+/// A pipe may be shared by several channels (fan-in, such as a probe fed by the inputs
+/// of a union). The runtimes then keep each lane's calls well-formed: a channel never
+/// feeds the pipe while another has output pending in it, and the pipe is drained once
+/// per lane, after all of its inputs. Channels sharing a pipe share every pipe after it.
 template <PipelineBreaker Traits>
 class PipeOp {
  public:
@@ -295,8 +302,10 @@ class PipeOp {
   const std::string& Name() const noexcept { return name_; }
 
   virtual PipelinePipe<Traits> Pipe() = 0;
-  virtual PipelineDrain<Traits> Drain() = 0;  // empty std::function means “no drain”
-  virtual std::unique_ptr<SourceOp<Traits>> ImplicitSource() = 0;
+  /// An empty function (the default) means the pipe has no tail output.
+  virtual PipelineDrain<Traits> Drain() { return {}; }
+  /// Defaults to `nullptr`: no stage boundary.
+  virtual std::unique_ptr<SourceOp<Traits>> ImplicitSource() { return nullptr; }
 
  private:
   std::string name_;
@@ -306,6 +315,11 @@ class PipeOp {
 ///
 /// The sink consumes the output stream. Most sinks return `PIPE_SINK_NEEDS_MORE` after
 /// successfully consuming a batch, and may return `BLOCKED(resumer)` for backpressure.
+///
+/// Every channel of a pipeline feeds the one sink, interleaved on each lane: while the
+/// sink has one channel blocked, another channel may bring it a batch on the same lane.
+/// A sink applying backpressure per lane blocks that channel too (returning the same
+/// resumer is fine; a blocked task waits on each resumer once).
 ///
 /// Frontend/Backend task groups:
 /// - `Frontend()` returns a list of task groups the host schedules strictly after the
@@ -333,9 +347,12 @@ class SinkOp {
   const std::string& Name() const noexcept { return name_; }
 
   virtual PipelineSink<Traits> Sink() = 0;
-  virtual std::vector<TaskGroup<Traits>> Frontend() = 0;
-  virtual std::optional<TaskGroup<Traits>> Backend() = 0;
-  virtual std::unique_ptr<SourceOp<Traits>> ImplicitSource() = 0;
+  /// Defaults to no frontend task groups.
+  virtual std::vector<TaskGroup<Traits>> Frontend() { return {}; }
+  /// Defaults to no backend task group.
+  virtual std::optional<TaskGroup<Traits>> Backend() { return std::nullopt; }
+  /// Defaults to `nullptr`.
+  virtual std::unique_ptr<SourceOp<Traits>> ImplicitSource() { return nullptr; }
 
  private:
   std::string name_;

@@ -14,8 +14,6 @@
 
 #include <broken_pipeline/schedule/detail/conditional_awaiter.h>
 
-#include <cassert>
-
 namespace bp::schedule::detail {
 
 ConditionalAwaiter::ConditionalAwaiter(std::size_t num_readies,
@@ -31,28 +29,41 @@ Result<std::shared_ptr<ConditionalAwaiter>> ConditionalAwaiter::MakeConditionalA
     return Status::Invalid("ConditionalAwaiter: num_readies must be > 0");
   }
 
-  auto awaiter =
-      std::shared_ptr<ConditionalAwaiter>(new ConditionalAwaiter(num_readies, std::move(resumers)));
+  auto awaiter = std::shared_ptr<ConditionalAwaiter>(
+      new ConditionalAwaiter(num_readies, std::move(resumers)));
   for (auto& resumer : awaiter->resumers_) {
     auto casted = std::dynamic_pointer_cast<CallbackResumer>(resumer);
     if (casted == nullptr) {
-      assert(false && "ConditionalAwaiter expects resumer type CallbackResumer");
       return Status::Invalid("ConditionalAwaiter: unexpected resumer type");
     }
-    casted->AddCallback([awaiter]() {
-      std::unique_lock<std::mutex> lock(awaiter->mutex_);
-      awaiter->readies_++;
-      awaiter->cv_.notify_one();
-    });
+    // Weak: resumers must not keep their awaiter alive (that would be a cycle, leaked
+    // whenever a resumer never fires). Whoever waits on the awaiter owns it. The
+    // awaiter is also the callback's owner, so the resumer drops the callback once the
+    // awaiter is gone.
+    casted->AddCallback(
+        [weak = std::weak_ptr<ConditionalAwaiter>(awaiter)]() {
+          if (auto awaiter = weak.lock()) {
+            std::unique_lock<std::mutex> lock(awaiter->mutex_);
+            awaiter->readies_++;
+            awaiter->cv_.notify_all();
+          }
+        },
+        awaiter);
   }
   return awaiter;
 }
 
 void ConditionalAwaiter::Wait() {
   std::unique_lock<std::mutex> lock(mutex_);
-  while (readies_ < num_readies_) {
+  while (readies_ < num_readies_ && !interrupted_) {
     cv_.wait(lock);
   }
+}
+
+void ConditionalAwaiter::Interrupt() {
+  std::unique_lock<std::mutex> lock(mutex_);
+  interrupted_ = true;
+  cv_.notify_all();
 }
 
 }  // namespace bp::schedule::detail

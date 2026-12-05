@@ -39,7 +39,7 @@ namespace bp::schedule::detail {
 /// - Counts resume signals until `num_readies` are observed.
 /// - Unblocks any thread waiting in `Wait()`.
 class ConditionalAwaiter final : public Awaiter,
-                                public std::enable_shared_from_this<ConditionalAwaiter> {
+                                 public std::enable_shared_from_this<ConditionalAwaiter> {
  public:
   /// @brief Block the calling thread until `num_readies` resumers have fired.
   void Wait();
@@ -53,8 +53,15 @@ class ConditionalAwaiter final : public Awaiter,
   static Result<std::shared_ptr<ConditionalAwaiter>> MakeConditionalAwaiter(
       std::size_t num_readies, std::vector<std::shared_ptr<Resumer>> resumers);
 
+  /// @brief Makes the awaiter ready regardless of its resumers.
+  ///
+  /// Schedulers call it to wake a task whose group was cancelled. Idempotent, and a
+  /// no-op once the awaiter is ready.
+  void Interrupt();
+
  private:
-  ConditionalAwaiter(std::size_t num_readies, std::vector<std::shared_ptr<Resumer>> resumers);
+  ConditionalAwaiter(std::size_t num_readies,
+                     std::vector<std::shared_ptr<Resumer>> resumers);
 
   std::size_t num_readies_;
   std::vector<std::shared_ptr<Resumer>> resumers_;
@@ -62,6 +69,7 @@ class ConditionalAwaiter final : public Awaiter,
   std::mutex mutex_;
   std::condition_variable cv_;
   std::size_t readies_{0};
+  bool interrupted_{false};
 };
 
 }  // namespace bp::schedule::detail

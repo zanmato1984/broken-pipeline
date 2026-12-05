@@ -1,0 +1,179 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Every C++ file must match .clang-format (the version is pinned: formatting differs
+  # between clang-format releases).
+  format:
+    name: clang-format
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: pipx run --spec clang-format==17.0.6 clang-format --dry-run --Werror $(git ls-files '*.h' '*.cpp')
+
+  # Header-only core: needs only a C++20 compiler and GoogleTest.
+  core:
+    name: core (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc
+            cxx: g++
+            sanitize: ""
+            werror: ""
+          - name: clang, asan + ubsan
+            cxx: clang++
+            sanitize: -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+            werror: -Werror
+          - name: clang, tsan
+            cxx: clang++
+            sanitize: -fsanitize=thread
+            werror: -Werror
+    steps:
+      - uses: actions/checkout@v4
+
+      # The runner kernel's mmap randomization is too wide for the sanitizers' shadow
+      # memory layout.
+      - name: Narrow mmap randomization
+        if: matrix.sanitize != ''
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtest-dev ninja-build
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DCMAKE_CXX_FLAGS="-Wall -Wextra ${{ matrix.werror }} ${{ matrix.sanitize }}"
+          -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.sanitize }}"
+          -DBROKEN_PIPELINE_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build build
+
+      # Repeat to shake out ordering-dependent failures in the multi-threaded tests.
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --timeout 300 --repeat until-fail:20
+
+      # The installed headers and exported CMake package must work on their own.
+      - name: Install and consume
+        if: matrix.sanitize == ''
+        run: |
+          cmake --install build --prefix "$RUNNER_TEMP/prefix"
+          cmake -S tests/install-consumer -B build/consumer -G Ninja \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra" \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/prefix"
+          cmake --build build/consumer
+          ./build/consumer/install-consumer
+
+  # Core on macOS with Apple Clang, in Release (assertions off), plus the core benchmark.
+  core-macos:
+    name: core (macOS, Apple Clang, release) + benchmark
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: brew install googletest ninja
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
+          -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+          -DBROKEN_PIPELINE_BUILD_TESTS=ON
+          -DBROKEN_PIPELINE_BUILD_BENCHMARKS=ON
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --timeout 300 --repeat until-fail:20
+
+      # Numbers from shared runners are noisy; this checks that the benchmark runs.
+      - name: Benchmark
+        run: ./build/benchmarks/broken-pipeline-step-overhead 200000
+
+  # Everything, including the Arrow/Folly schedule runtime, in the conda dev environment:
+  # plain, under AddressSanitizer and UndefinedBehaviorSanitizer, and under
+  # ThreadSanitizer. Folly is not built with TSan, so the TSan entry leaves out the
+  # tests that run on Folly executors (AsyncDualPool and FutureAwaiter), whose reports
+  # would come from uninstrumented Folly code; the other three schedulers run in full.
+  full:
+    name: full (conda, Arrow + Folly${{ matrix.suffix }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suffix: ""
+            sanitize: ""
+          - suffix: ", asan + ubsan"
+            sanitize: -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+          - suffix: ", tsan"
+            sanitize: -fsanitize=thread
+            gtest_filter: -*AsyncDualPool*:FutureAwaiterTest.*:CallbackResumerFutureTest.*
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Narrow mmap randomization
+        if: matrix.sanitize != ''
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: conda/broken-pipeline-dev.yml
+          create-args: cxx-compiler
+          cache-environment: true
+
+      - name: Configure
+        run: >
+          cmake --preset tests -DCMAKE_PREFIX_PATH="$CONDA_PREFIX"
+          -DBROKEN_PIPELINE_BUILD_BENCHMARKS=ON
+          -DCMAKE_CXX_FLAGS="$CXXFLAGS ${{ matrix.sanitize }}"
+          -DCMAKE_EXE_LINKER_FLAGS="$LDFLAGS ${{ matrix.sanitize }}"
+
+      - name: Build
+        run: cmake --build --preset tests
+
+      # Leak checking stays with the core jobs: Folly keeps process-lifetime singletons.
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          GTEST_FILTER: ${{ matrix.gtest_filter || '*' }}
+        run: ctest --preset tests --timeout 300 --repeat until-fail:3
+
+      # Shared runners are noisy; this checks that every scheduler runs the benchmark.
+      - name: Scheduler benchmark
+        if: matrix.sanitize == ''
+        run: ./build/tests/benchmarks/broken-pipeline-scheduler-overhead 20000
+
+      - name: Build and run the system-Arrow example
+        if: matrix.sanitize == ''
+        run: |
+          cmake -S examples/system-arrow -B build/example -G Ninja -DCMAKE_PREFIX_PATH="$CONDA_PREFIX"
+          cmake --build build/example
+          ./build/example/system-arrow

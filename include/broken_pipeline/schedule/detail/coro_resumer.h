@@ -16,105 +16,57 @@
 
 /// @file coro_resumer.h
 ///
-/// @brief Coroutine-friendly resumer for coroutine schedulers.
+/// @brief Resumer for coroutine schedulers.
 ///
-/// `CoroResumer` is a lock-free, callback-based `bp::Resumer` designed for
-/// coroutine schedulers. It supports concurrent `Resume()` and callback
-/// registration without locks.
+/// `CoroResumer` is a callback-based `bp::Resumer` designed for coroutine schedulers.
+/// It supports concurrent `Resume()` and callback registration.
 
+#include <broken_pipeline/schedule/detail/resume_callbacks.h>
 #include <broken_pipeline/task.h>
 
-#include <atomic>
+#include <cstddef>
 #include <functional>
+#include <memory>
 #include <utility>
+#include <vector>
 
 namespace bp::schedule::detail {
 
-/// @brief Lock-free resumer that runs callbacks exactly once on resume.
+/// @brief Resumer that runs callbacks exactly once on resume.
 class CoroResumer final : public bp::Resumer {
  public:
-  using Callback = std::function<void()>;
+  using Callback = ResumeCallbacks::Callback;
 
-  ~CoroResumer() override {
-    auto* head = callbacks_.load(std::memory_order_acquire);
-    if (head == kResumedSentinel()) {
-      return;
-    }
-    while (head != nullptr) {
-      auto* next = head->next;
-      delete head;
-      head = next;
-    }
-  }
-
+  /// @brief Marks the resumer resumed and runs its callbacks, once.
   void Resume() override {
-    auto* head =
-        callbacks_.exchange(kResumedSentinel(), std::memory_order_acq_rel);
-    if (head == kResumedSentinel()) {
+    std::vector<Callback> callbacks;
+    if (!callbacks_.Fire(&callbacks)) {
       return;
     }
-
-    CallbackNode* reversed = nullptr;
-    while (head != nullptr) {
-      auto* next = head->next;
-      head->next = reversed;
-      reversed = head;
-      head = next;
-    }
-    head = reversed;
-
-    while (head != nullptr) {
-      auto* next = head->next;
-      auto cb = std::move(head->cb);
-      delete head;
-      head = next;
-      if (cb) {
-        cb();
-      }
+    for (auto& cb : callbacks) {
+      cb();
     }
   }
 
-  bool IsResumed() const override {
-    return callbacks_.load(std::memory_order_acquire) == kResumedSentinel();
-  }
+  bool IsResumed() const override { return callbacks_.Fired(); }
 
-  /// @brief Register a callback to run on resume (or immediately if already resumed).
-  void AddCallback(Callback cb) {
-    auto* head = callbacks_.load(std::memory_order_acquire);
-    if (head == kResumedSentinel()) {
-      if (cb) {
-        cb();
-      }
-      return;
-    }
-
-    auto* node = new CallbackNode{std::move(cb), nullptr};
-    while (head != kResumedSentinel()) {
-      node->next = head;
-      if (callbacks_.compare_exchange_weak(head, node, std::memory_order_release,
-                                          std::memory_order_acquire)) {
-        return;
-      }
-    }
-
-    auto call_now = std::move(node->cb);
-    delete node;
-    if (call_now) {
-      call_now();
+  /// @brief Registers `cb` to run when the resumer is resumed, or runs it at once on
+  /// the caller's thread if it already was.
+  ///
+  /// `owner`, if set, is the awaiter `cb` notifies: `cb` is dropped once `owner` is
+  /// gone, so a resumer that stays pending does not collect callbacks of awaiters that
+  /// no longer exist.
+  void AddCallback(Callback cb, std::weak_ptr<const void> owner = {}) {
+    if (!callbacks_.Add(cb, std::move(owner)) && cb) {
+      cb();
     }
   }
+
+  /// @brief Callbacks registered and not yet run (for tests).
+  std::size_t NumPendingCallbacks() const { return callbacks_.NumPending(); }
 
  private:
-  struct CallbackNode {
-    Callback cb;
-    CallbackNode* next;
-  };
-
-  static CallbackNode* kResumedSentinel() {
-    return reinterpret_cast<CallbackNode*>(1);
-  }
-
-  std::atomic<CallbackNode*> callbacks_{nullptr};
+  ResumeCallbacks callbacks_;
 };
 
 }  // namespace bp::schedule::detail

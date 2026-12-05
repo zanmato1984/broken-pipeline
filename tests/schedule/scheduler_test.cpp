@@ -17,20 +17,32 @@
 #include <broken_pipeline/schedule/async_dual_pool_scheduler.h>
 #include <broken_pipeline/schedule/naive_parallel_scheduler.h>
 #include <broken_pipeline/schedule/parallel_coro_scheduler.h>
+#include <broken_pipeline/schedule/run_pipeline.h>
 #include <broken_pipeline/schedule/sequential_coro_scheduler.h>
 
+#include <arrow/record_batch.h>
 #include <arrow/testing/gtest_util.h>
+#include <arrow/type.h>
 
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/executors/IOThreadPoolExecutor.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <future>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace bp::schedule::test {
@@ -76,7 +88,25 @@ class ScheduleTest : public ::testing::Test {
 using SchedulerTypes =
     ::testing::Types<AsyncDualPoolSchedulerHolder, NaiveParallelSchedulerHolder,
                      ParallelCoroSchedulerHolder, SequentialCoroSchedulerHolder>;
-TYPED_TEST_SUITE(ScheduleTest, SchedulerTypes);
+
+/// Names each typed test after its scheduler, as in `ScheduleTest/AsyncDualPool.X`, so
+/// that a filter can select the schedulers to run (the sanitizer CI does).
+struct SchedulerNames {
+  template <typename SchedulerHolder>
+  static std::string GetName(int) {
+    if constexpr (std::is_same_v<SchedulerHolder, AsyncDualPoolSchedulerHolder>) {
+      return "AsyncDualPool";
+    } else if constexpr (std::is_same_v<SchedulerHolder, NaiveParallelSchedulerHolder>) {
+      return "NaiveParallel";
+    } else if constexpr (std::is_same_v<SchedulerHolder, ParallelCoroSchedulerHolder>) {
+      return "ParallelCoro";
+    } else {
+      static_assert(std::is_same_v<SchedulerHolder, SequentialCoroSchedulerHolder>);
+      return "SequentialCoro";
+    }
+  }
+};
+TYPED_TEST_SUITE(ScheduleTest, SchedulerTypes, SchedulerNames);
 
 }  // namespace
 
@@ -150,12 +180,13 @@ TYPED_TEST(ScheduleTest, YieldTask) {
   constexpr std::size_t num_tasks = kCpuThreadPoolSize * 4;
   std::mutex cpu_thread_ids_mutex, io_thread_ids_mutex;
   std::unordered_set<std::thread::id> cpu_thread_ids, io_thread_ids;
-  std::vector<bool> task_yielded(num_tasks, false);
+  // Not vector<bool>: task instances write their own elements concurrently.
+  std::vector<char> task_yielded(num_tasks, 0);
 
   Task task("YieldTask", [&](const TaskContext&, TaskId task_id) -> Result<TaskStatus> {
     std::this_thread::sleep_for(kTinySleep);
     if (!task_yielded[task_id]) {
-      task_yielded[task_id] = true;
+      task_yielded[task_id] = 1;
       {
         std::lock_guard<std::mutex> lock(cpu_thread_ids_mutex);
         cpu_thread_ids.insert(std::this_thread::get_id());
@@ -172,6 +203,14 @@ TYPED_TEST(ScheduleTest, YieldTask) {
   auto result = this->ScheduleTask(std::move(task), num_tasks);
   ASSERT_OK(result);
   ASSERT_TRUE(result->IsFinished()) << result->ToString();
+  EXPECT_EQ(std::count(task_yielded.begin(), task_yielded.end(), 1),
+            static_cast<std::ptrdiff_t>(num_tasks));
+  if constexpr (std::is_same_v<TypeParam, AsyncDualPoolSchedulerHolder>) {
+    // The step after a yield runs on the IO pool, the others on the CPU pool.
+    for (const auto& id : io_thread_ids) {
+      EXPECT_EQ(cpu_thread_ids.count(id), 0u);
+    }
+  }
 }
 
 TYPED_TEST(ScheduleTest, BlockedTask) {
@@ -365,6 +404,1112 @@ TYPED_TEST(ScheduleTest, ErrorAndCancel) {
   ASSERT_FALSE(result.ok());
   ASSERT_EQ(result.status().message(), "42");
   kickoff.get();
+}
+
+namespace {
+
+/// Resumes resumers from its own thread, so that resumption races with suspension.
+class BackgroundResumer {
+ public:
+  BackgroundResumer() : thread_([this] { Run(); }) {}
+  ~BackgroundResumer() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stop_ = true;
+    }
+    cv_.notify_one();
+    thread_.join();
+  }
+
+  void Resume(std::shared_ptr<Resumer> resumer) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      queue_.push_back(std::move(resumer));
+    }
+    cv_.notify_one();
+  }
+
+ private:
+  void Run() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (true) {
+      cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+      if (queue_.empty()) {
+        return;
+      }
+      auto resumer = std::move(queue_.front());
+      queue_.pop_front();
+      lock.unlock();
+      resumer->Resume();
+      lock.lock();
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::deque<std::shared_ptr<Resumer>> queue_;
+  bool stop_ = false;
+  std::thread thread_;
+};
+
+Result<std::pair<std::shared_ptr<Resumer>, TaskStatus>> BlockOnNewResumer(
+    const TaskContext& task_ctx) {
+  ARROW_ASSIGN_OR_RAISE(auto resumer, task_ctx.resumer_factory());
+  ARROW_ASSIGN_OR_RAISE(auto awaiter, task_ctx.awaiter_factory({resumer}));
+  return std::make_pair(std::move(resumer), TaskStatus::Blocked(std::move(awaiter)));
+}
+
+}  // namespace
+
+// Regression: a scheduler must count a task instance as done exactly once, even when a
+// resumer fires while the instance is still suspending. Every instance blocks many
+// times; the continuation must still run after all of them, exactly once.
+TYPED_TEST(ScheduleTest, BlockedTasksResumedConcurrently) {
+  constexpr std::size_t num_tasks = 16;
+  constexpr int num_blocks = 50;
+  BackgroundResumer background;
+  std::vector<int> blocks(num_tasks, 0);
+  std::atomic<std::size_t> finished = 0, cont_saw = 0, cont_runs = 0;
+
+  Task task("Task",
+            [&](const TaskContext& task_ctx, TaskId task_id) -> Result<TaskStatus> {
+              if (blocks[task_id]++ < num_blocks) {
+                ARROW_ASSIGN_OR_RAISE(auto blocked, BlockOnNewResumer(task_ctx));
+                background.Resume(std::move(blocked.first));
+                return std::move(blocked.second);
+              }
+              finished++;
+              return TaskStatus::Finished();
+            });
+  Continuation cont("Cont", [&](const TaskContext&) -> Result<TaskStatus> {
+    cont_saw = finished.load();
+    cont_runs++;
+    return TaskStatus::Finished();
+  });
+
+  auto result = this->ScheduleTask(std::move(task), num_tasks, std::move(cont));
+  ASSERT_OK(result);
+  ASSERT_TRUE(result->IsFinished()) << result->ToString();
+  EXPECT_EQ(cont_saw, num_tasks);
+  EXPECT_EQ(cont_runs, 1u);
+}
+
+// An error cancels the group: siblings blocked on resumers that nobody will resume are
+// woken, and none of them runs again.
+TYPED_TEST(ScheduleTest, ErrorWakesBlockedSiblings) {
+  constexpr std::size_t num_tasks = 8;
+  std::mutex mutex;
+  std::vector<std::shared_ptr<Resumer>> resumers;
+  std::vector<int> calls(num_tasks, 0);
+  bool hung = false;
+
+  Task task("Task",
+            [&](const TaskContext& task_ctx, TaskId task_id) -> Result<TaskStatus> {
+              std::lock_guard<std::mutex> lock(mutex);
+              ++calls[task_id];
+              if (hung) {
+                return TaskStatus::Finished();
+              }
+              if (task_id == 0) {
+                if (resumers.size() < num_tasks - 1) {
+                  return TaskStatus::Yield();  // let the siblings block first
+                }
+                return Status::UnknownError("boom");
+              }
+              ARROW_ASSIGN_OR_RAISE(auto blocked, BlockOnNewResumer(task_ctx));
+              resumers.push_back(std::move(blocked.first));
+              return std::move(blocked.second);
+            });
+
+  auto future = std::async(std::launch::async, [&]() {
+    return this->ScheduleTask(std::move(task), num_tasks);
+  });
+  if (future.wait_for(std::chrono::seconds(20)) != std::future_status::ready) {
+    std::lock_guard<std::mutex> lock(mutex);
+    hung = true;  // unhang the test before failing it
+    for (auto& resumer : resumers) {
+      resumer->Resume();
+    }
+    ADD_FAILURE() << "the group hung after an error";
+  }
+  auto result = future.get();
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.status().message(), "boom");
+  for (TaskId task_id = 1; task_id < num_tasks; ++task_id) {
+    EXPECT_EQ(calls[task_id], 1) << "task " << task_id;
+  }
+}
+
+TYPED_TEST(ScheduleTest, TaskExceptionIsAnError) {
+  constexpr std::size_t num_tasks = 4;
+  std::vector<int> steps(num_tasks, 0);
+  Task task("Thrower", [&](const TaskContext&, TaskId task_id) -> Result<TaskStatus> {
+    if (task_id == 2) {
+      throw std::runtime_error("kaboom");
+    }
+    // The siblings keep going until cancelled (bounded, so a regression fails, not
+    // hangs).
+    std::this_thread::sleep_for(kTinySleep);
+    return ++steps[task_id] < 200 ? TaskStatus::Continue() : TaskStatus::Finished();
+  });
+
+  auto result = this->ScheduleTask(std::move(task), num_tasks);
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.status().message(), "task 'Thrower' threw: kaboom");
+}
+
+TYPED_TEST(ScheduleTest, ContinuationExceptionIsAnError) {
+  Task task("Task", [](const TaskContext&, TaskId) -> Result<TaskStatus> {
+    return TaskStatus::Finished();
+  });
+  Continuation cont("Cont", [](const TaskContext&) -> Result<TaskStatus> {
+    throw std::runtime_error("kaboom");
+  });
+
+  auto result = this->ScheduleTask(std::move(task), 2, std::move(cont));
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.status().message(), "continuation 'Cont' threw: kaboom");
+}
+
+// Task groups keep the executors, not the scheduler: moving the scheduler (and freeing
+// the moved-from one) while a group runs is fine.
+TEST(AsyncDualPoolSchedulerTest, MoveWhileRunning) {
+  auto source =
+      std::make_unique<AsyncDualPoolScheduler>(/*cpu_threads=*/2, /*io_threads=*/1);
+  std::atomic<int> steps = 0;
+  Task task("Task", [&](const TaskContext&, TaskId) -> Result<TaskStatus> {
+    std::this_thread::sleep_for(kTinySleep);
+    return ++steps < 20 ? TaskStatus::Continue() : TaskStatus::Finished();
+  });
+  TaskGroup group("Group", std::move(task), 1);
+  auto handle = source->ScheduleTaskGroup(group, source->MakeTaskContext());
+
+  AsyncDualPoolScheduler target(std::move(*source));
+  source.reset();
+
+  auto result = target.WaitTaskGroup(handle);
+  ASSERT_OK(result);
+  EXPECT_TRUE(result->IsFinished());
+}
+
+TYPED_TEST(ScheduleTest, StatusesAreRecordedOnlyOnRequest) {
+  constexpr std::size_t num_tasks = 2;
+  constexpr int steps_per_task = 5;
+  std::vector<int> steps(num_tasks, 0);
+  Task task("Task", [&](const TaskContext&, TaskId task_id) -> Result<TaskStatus> {
+    return ++steps[task_id] < steps_per_task ? TaskStatus::Continue()
+                                             : TaskStatus::Finished();
+  });
+  TaskGroup group("Group", std::move(task), num_tasks);
+  TypeParam holder;
+
+  auto unrecorded =
+      holder.scheduler.ScheduleTaskGroup(group, holder.scheduler.MakeTaskContext());
+  ASSERT_OK(holder.scheduler.WaitTaskGroup(unrecorded));
+  EXPECT_TRUE(unrecorded.statuses->empty());
+
+  std::fill(steps.begin(), steps.end(), 0);
+  std::vector<TaskStatus> statuses;
+  auto recorded = holder.scheduler.ScheduleTaskGroup(
+      group, holder.scheduler.MakeTaskContext(), &statuses);
+  ASSERT_OK(holder.scheduler.WaitTaskGroup(recorded));
+  EXPECT_EQ(statuses.size(), num_tasks * steps_per_task);
+}
+
+// Two threads wait on two groups at once; the group being driven can only finish
+// after a resumer fired from a third thread, and the other group waits on it. A
+// wake-up delivered to the wrong waiting thread used to hang both.
+TEST(SequentialCoroSchedulerTest, ConcurrentWaitersDoNotLoseWakeUps) {
+  for (int round = 0; round < 50; ++round) {
+    SequentialCoroScheduler scheduler;
+    std::shared_ptr<Resumer> resumer_a, resumer_b;
+    std::mutex mutex;
+    std::condition_variable cv;
+
+    Task task_a("A", [&](const TaskContext& task_ctx, TaskId) -> Result<TaskStatus> {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (resumer_a == nullptr) {
+        ARROW_ASSIGN_OR_RAISE(auto blocked, BlockOnNewResumer(task_ctx));
+        resumer_a = std::move(blocked.first);
+        cv.notify_all();
+        return std::move(blocked.second);
+      }
+      if (resumer_b != nullptr) {
+        resumer_b->Resume();  // B can finish only after A resumed
+      }
+      return resumer_b != nullptr ? TaskStatus::Finished() : TaskStatus::Continue();
+    });
+    Task task_b("B", [&](const TaskContext& task_ctx, TaskId) -> Result<TaskStatus> {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (resumer_b == nullptr) {
+        ARROW_ASSIGN_OR_RAISE(auto blocked, BlockOnNewResumer(task_ctx));
+        resumer_b = std::move(blocked.first);
+        cv.notify_all();
+        return std::move(blocked.second);
+      }
+      return TaskStatus::Finished();
+    });
+
+    auto handle_a = scheduler.ScheduleTaskGroup(TaskGroup("A", std::move(task_a), 1),
+                                                scheduler.MakeTaskContext());
+    auto handle_b = scheduler.ScheduleTaskGroup(TaskGroup("B", std::move(task_b), 1),
+                                                scheduler.MakeTaskContext());
+    auto wait_a =
+        std::async(std::launch::async, [&] { return scheduler.WaitTaskGroup(handle_a); });
+    auto wait_b =
+        std::async(std::launch::async, [&] { return scheduler.WaitTaskGroup(handle_b); });
+    {
+      std::unique_lock<std::mutex> lock(mutex);
+      ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(10), [&] {
+        return resumer_a != nullptr && resumer_b != nullptr;
+      }));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    resumer_a->Resume();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const bool done = wait_a.wait_until(deadline) == std::future_status::ready &&
+                      wait_b.wait_until(deadline) == std::future_status::ready;
+    if (!done) {
+      resumer_b->Resume();  // unhang before failing
+      FAIL() << "round " << round << ": waiters hung";
+    }
+    ASSERT_OK(wait_a.get());
+    ASSERT_OK(wait_b.get());
+  }
+}
+
+// Dropping a group's handle without waiting, while another thread drives the shared
+// engine (and so may be running that group's coroutines), cancels the group and sees
+// it through instead of destroying coroutines that are running.
+TEST(SequentialCoroSchedulerTest, DroppingAHandleWhileTheEngineRunsIsSafe) {
+  SequentialCoroScheduler scheduler;
+  std::atomic_bool stop_driver = false;
+  Task driver("Driver", [&](const TaskContext&, TaskId) -> Result<TaskStatus> {
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
+    return stop_driver ? TaskStatus::Finished() : TaskStatus::Continue();
+  });
+  auto driver_handle = scheduler.ScheduleTaskGroup(
+      TaskGroup("Driver", std::move(driver), 1), scheduler.MakeTaskContext());
+  auto driving = std::async(std::launch::async,
+                            [&] { return scheduler.WaitTaskGroup(driver_handle); });
+
+  std::atomic<int> dropped_steps = 0;
+  for (int round = 0; round < 20; ++round) {
+    Task task("Dropped", [&](const TaskContext&, TaskId) -> Result<TaskStatus> {
+      ++dropped_steps;
+      std::this_thread::sleep_for(std::chrono::microseconds(50));
+      return TaskStatus::Continue();  // never finishes on its own
+    });
+    auto handle = scheduler.ScheduleTaskGroup(TaskGroup("Dropped", std::move(task), 4),
+                                              scheduler.MakeTaskContext());
+    std::this_thread::sleep_for(std::chrono::microseconds(200 * (round % 4)));
+  }  // each handle is dropped here, mid-run
+
+  stop_driver = true;
+  ASSERT_EQ(driving.wait_for(std::chrono::seconds(20)), std::future_status::ready);
+  ASSERT_OK(driving.get());
+}
+
+// Task 1 fails; task 0, already mid-step, fails afterwards because of it. The group
+// reports the root cause, not the error with the lowest task id.
+TYPED_TEST(ScheduleTest, TheFirstErrorToOccurIsReported) {
+  if constexpr (std::is_same_v<TypeParam, SequentialCoroSchedulerHolder>) {
+    GTEST_SKIP() << "steps never overlap: task 0 cannot be mid-step";
+  }
+  std::atomic_bool root_failed = false;
+  Task task("Cascade", [&](const TaskContext&, TaskId task_id) -> Result<TaskStatus> {
+    if (task_id == 1) {
+      root_failed = true;
+      return Status::UnknownError("root cause");
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!root_failed && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(kShortSleep);  // task 1's failure is recorded first
+    return Status::UnknownError("secondary");
+  });
+  auto result = this->ScheduleTask(std::move(task), 2);
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.status().message(), "root cause");
+}
+
+// --- A compiled pipeline on every scheduler ----------------------------------------
+
+/// A batch whose only content is its row count.
+Batch Rows(int64_t num_rows) {
+  return arrow::RecordBatch::Make(arrow::schema({}), num_rows, arrow::ArrayVector{});
+}
+
+/// Emits batches of 1..n rows on every lane.
+class CountingSource final : public SourceOp {
+ public:
+  CountingSource(std::size_t dop, int64_t n) : next_(dop, 0), n_(n) {}
+  PipelineSource Source() override {
+    return [this](const TaskContext&, ThreadId lane) -> OpResult {
+      if (next_[lane] < n_) {
+        return OpOutput::SourcePipeHasMore(Rows(++next_[lane]));
+      }
+      return OpOutput::Finished();
+    };
+  }
+
+ private:
+  std::vector<int64_t> next_;
+  int64_t n_;
+};
+
+/// Shared by both channels: emits every input twice (the second time when re-entered);
+/// its drain emits one row per input. Fails on any call that breaks its contract.
+class TwiceAndCountPipe final : public PipeOp {
+ public:
+  explicit TwiceAndCountPipe(std::size_t dop) : lanes_(dop) {}
+  PipelinePipe Pipe() override {
+    return [this](const TaskContext&, ThreadId lane_id,
+                  std::optional<Batch> input) -> OpResult {
+      auto& lane = lanes_[lane_id];
+      if (input.has_value()) {
+        if (lane.pending != nullptr || lane.drained) {
+          return Status::Invalid("pipe input while output pending or after drain");
+        }
+        ++lane.inputs;
+        lane.pending = *input;
+        return OpOutput::SourcePipeHasMore(std::move(*input));
+      }
+      if (lane.pending != nullptr) {
+        return OpOutput::PipeEven(std::exchange(lane.pending, nullptr));
+      }
+      return OpOutput::PipeSinkNeedsMore();
+    };
+  }
+  PipelineDrain Drain() override {
+    return [this](const TaskContext&, ThreadId lane_id) -> OpResult {
+      auto& lane = lanes_[lane_id];
+      if (std::exchange(lane.drained, true)) {
+        return Status::Invalid("pipe drained twice");
+      }
+      return OpOutput::Finished(Rows(lane.inputs));
+    };
+  }
+
+ private:
+  struct Lane {
+    Batch pending;
+    int64_t inputs = 0;
+    bool drained = false;
+  };
+  std::vector<Lane> lanes_;
+};
+
+/// Sums rows; applies backpressure on every 7th batch of a lane, released shortly after
+/// by another thread.
+class BackpressureSumSink final : public SinkOp {
+ public:
+  explicit BackpressureSumSink(std::size_t dop) : counts_(dop, 0) {}
+  ~BackpressureSumSink() override {
+    for (auto& releaser : releasers_) {
+      releaser.join();
+    }
+  }
+  PipelineSink Sink() override {
+    return [this](const TaskContext& task_ctx, ThreadId lane,
+                  std::optional<Batch> input) -> OpResult {
+      if (!input.has_value()) {
+        return OpOutput::PipeSinkNeedsMore();
+      }
+      rows += (*input)->num_rows();
+      if (++counts_[lane] % 7 == 0) {
+        ARROW_ASSIGN_OR_RAISE(auto resumer, task_ctx.resumer_factory());
+        {
+          std::lock_guard<std::mutex> lock(releasers_mutex_);
+          releasers_.emplace_back([resumer] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            resumer->Resume();
+          });
+        }
+        return OpOutput::Blocked(std::move(resumer));
+      }
+      return OpOutput::PipeSinkNeedsMore();
+    };
+  }
+
+  std::atomic<int64_t> rows = 0;
+
+ private:
+  std::vector<int64_t> counts_;
+  std::mutex releasers_mutex_;
+  std::vector<std::thread> releasers_;
+};
+
+// Several lanes, two channels fanning into one pipe, backpressure, and a drain.
+TYPED_TEST(ScheduleTest, CompiledPipelineWithASharedPipeRunsOnEveryLane) {
+  constexpr std::size_t kDop = 4;
+  constexpr int64_t kN = 50;
+  CountingSource left(kDop, kN), right(kDop, kN);
+  TwiceAndCountPipe pipe(kDop);
+  BackpressureSumSink sink(kDop);
+  Pipeline pipeline("E2E", {{&left, {&pipe}}, {&right, {&pipe}}}, &sink);
+  auto exec = Compile(pipeline, kDop);
+  ASSERT_EQ(exec.Pipelinexes().size(), 1u);
+
+  auto result =
+      this->ScheduleTask(exec.Pipelinexes()[0].PipeExec().TaskGroup().Task(), kDop);
+  ASSERT_OK(result);
+  ASSERT_TRUE(result->IsFinished()) << result->ToString();
+  // Per lane: every row twice from each channel, plus one drained row per input.
+  constexpr int64_t kPerLane = 2 * 2 * (kN * (kN + 1) / 2) + 2 * kN;
+  EXPECT_EQ(sink.rows.load(), static_cast<int64_t>(kDop) * kPerLane);
+}
+
+// --- Cancelling a group, and running a whole pipeline -------------------------------
+
+TYPED_TEST(ScheduleTest, CancelStopsARunningGroup) {
+  constexpr std::size_t kNumTasks = 4;
+  std::atomic<std::size_t> blocked = 0;
+  std::atomic<std::size_t> steps = 0;
+  // Even task instances block on a resumer that is never resumed; odd ones never end.
+  Task task("Endless",
+            [&](const TaskContext& task_ctx, TaskId task_id) -> Result<TaskStatus> {
+              if (task_id % 2 == 0) {
+                ARROW_ASSIGN_OR_RAISE(auto resumer, task_ctx.resumer_factory());
+                ARROW_ASSIGN_OR_RAISE(auto awaiter, task_ctx.awaiter_factory({resumer}));
+                ++blocked;
+                return TaskStatus::Blocked(std::move(awaiter));
+              }
+              ++steps;
+              std::this_thread::yield();
+              return TaskStatus::Continue();
+            });
+  TaskGroup group("Endless", std::move(task), kNumTasks);
+
+  TypeParam holder;
+  auto handle =
+      holder.scheduler.ScheduleTaskGroup(group, holder.scheduler.MakeTaskContext());
+  // Cancels from another thread: a SequentialCoroScheduler group runs only while this
+  // thread waits.
+  std::thread canceller([&] {
+    while (blocked < kNumTasks / 2 || steps < 100) {
+      std::this_thread::yield();
+    }
+    holder.scheduler.CancelTaskGroup(handle);
+  });
+  auto result = holder.scheduler.WaitTaskGroup(handle);
+  canceller.join();
+  ASSERT_OK(result);
+  EXPECT_TRUE(result->IsCancelled()) << result->ToString();
+}
+
+TYPED_TEST(ScheduleTest, CancellingAFinishedGroupChangesNothing) {
+  Task task("Done", [](const TaskContext&, TaskId) -> Result<TaskStatus> {
+    return TaskStatus::Finished();
+  });
+  TaskGroup group("Done", std::move(task), 2);
+  TypeParam holder;
+  auto handle =
+      holder.scheduler.ScheduleTaskGroup(group, holder.scheduler.MakeTaskContext());
+  auto result = holder.scheduler.WaitTaskGroup(handle);
+  holder.scheduler.CancelTaskGroup(handle);
+  ASSERT_OK(result);
+  EXPECT_TRUE(result->IsFinished()) << result->ToString();
+}
+
+/// Entries added from any thread.
+class SharedLog {
+ public:
+  void Add(std::string entry) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_.push_back(std::move(entry));
+  }
+  std::vector<std::string> Entries() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return entries_;
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  std::vector<std::string> entries_;
+};
+
+/// A one-task group that adds `entry` to `log`; with `block`, it then blocks on a
+/// resumer nothing resumes, so it ends only when cancelled.
+TaskGroup LoggingGroup(const std::string& entry, SharedLog& log, bool block = false) {
+  Task task(
+      entry,
+      [entry, &log, block](const TaskContext& task_ctx, TaskId) -> Result<TaskStatus> {
+        log.Add(entry);
+        if (!block) {
+          return TaskStatus::Finished();
+        }
+        ARROW_ASSIGN_OR_RAISE(auto resumer, task_ctx.resumer_factory());
+        ARROW_ASSIGN_OR_RAISE(auto awaiter, task_ctx.awaiter_factory({resumer}));
+        return TaskStatus::Blocked(std::move(awaiter));
+      });
+  return TaskGroup("Log", std::move(task), 1);
+}
+
+/// Emits batches of `rows` rows once across all lanes, after logging its name on its
+/// first call; fails if `rows` starts with -1. Its frontend and backend log themselves.
+class LoggedSource final : public SourceOp {
+ public:
+  LoggedSource(std::string name, std::vector<int64_t> rows, SharedLog& log)
+      : name_(std::move(name)), rows_(std::move(rows)), log_(log) {}
+  PipelineSource Source() override {
+    return [this](const TaskContext&, ThreadId) -> OpResult {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!std::exchange(started_, true)) {
+        log_.Add(name_);
+      }
+      if (!rows_.empty() && rows_.front() == -1) {
+        return Status::UnknownError(name_, " failed");
+      }
+      if (rows_.empty()) {
+        return OpOutput::Finished();
+      }
+      const auto num_rows = rows_.back();
+      rows_.pop_back();
+      return OpOutput::SourcePipeHasMore(Rows(num_rows));
+    };
+  }
+  std::vector<TaskGroup> Frontend() override {
+    return {LoggingGroup(name_ + " frontend", log_)};
+  }
+  std::optional<TaskGroup> Backend() override {
+    return LoggingGroup(name_ + " backend", log_);
+  }
+
+ private:
+  std::string name_;
+  std::mutex mutex_;
+  std::vector<int64_t> rows_;
+  bool started_ = false;
+  SharedLog& log_;
+};
+
+/// Passes batches through; its implicit source roots a second pipelinexe.
+class LoggedJoin final : public PipeOp {
+ public:
+  explicit LoggedJoin(SharedLog& log) : log_(log) {}
+  PipelinePipe Pipe() override {
+    return [](const TaskContext&, ThreadId, std::optional<Batch> input) -> OpResult {
+      if (input.has_value()) {
+        return OpOutput::PipeEven(std::move(*input));
+      }
+      return OpOutput::PipeSinkNeedsMore();
+    };
+  }
+  std::unique_ptr<SourceOp> ImplicitSource() override {
+    return std::make_unique<LoggedSource>("implicit", std::vector<int64_t>{100}, log_);
+  }
+
+ private:
+  SharedLog& log_;
+};
+
+/// Sums rows; its frontend logs the sum it sees, its backend logs itself (and, with
+/// `blocking_backend`, then runs until cancelled).
+class LoggedSum final : public SinkOp {
+ public:
+  LoggedSum(SharedLog& log, bool blocking_backend)
+      : log_(log), blocking_backend_(blocking_backend) {}
+  PipelineSink Sink() override {
+    return [this](const TaskContext&, ThreadId, std::optional<Batch> input) -> OpResult {
+      if (input.has_value()) {
+        rows_ += (*input)->num_rows();
+      }
+      return OpOutput::PipeSinkNeedsMore();
+    };
+  }
+  std::vector<TaskGroup> Frontend() override {
+    Task task("SinkFrontend", [this](const TaskContext&, TaskId) -> Result<TaskStatus> {
+      log_.Add("sink frontend rows=" + std::to_string(rows_.load()));
+      return TaskStatus::Finished();
+    });
+    return {TaskGroup("SinkFrontend", std::move(task), 1)};
+  }
+  std::optional<TaskGroup> Backend() override {
+    return LoggingGroup("sink backend", log_, blocking_backend_);
+  }
+
+ private:
+  SharedLog& log_;
+  bool blocking_backend_;
+  std::atomic<int64_t> rows_ = 0;
+};
+
+TYPED_TEST(ScheduleTest, RunPipelineRunsEveryGroupInOrder) {
+  SharedLog log;
+  LoggedSource source("source", {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, log);
+  LoggedJoin join(log);
+  LoggedSum sink(log, /*blocking_backend=*/false);
+  Pipeline pipeline("Logged", {{&source, {&join}}}, &sink);
+  auto exec = Compile(pipeline, 2);
+  ASSERT_EQ(exec.Pipelinexes().size(), 2u);
+
+  TypeParam holder;
+  auto result = RunPipeline(holder.scheduler, exec, holder.scheduler.MakeTaskContext());
+  ASSERT_OK(result);
+  ASSERT_TRUE(result->IsFinished()) << result->ToString();
+
+  // Backends run alongside; everything else is strictly ordered.
+  const auto entries = log.Entries();
+  std::vector<std::string> ordered;
+  for (const auto& entry : entries) {
+    if (!entry.ends_with("backend")) {
+      ordered.push_back(entry);
+    }
+  }
+  EXPECT_EQ(ordered,
+            (std::vector<std::string>{"source frontend", "source", "implicit frontend",
+                                      "implicit", "sink frontend rows=155"}));
+  for (const auto* backend : {"source backend", "implicit backend", "sink backend"}) {
+    EXPECT_EQ(std::count(entries.begin(), entries.end(), backend), 1) << backend;
+  }
+}
+
+// The sink's backend runs until cancelled: RunPipeline must cancel it once the source
+// fails, or it never returns.
+TYPED_TEST(ScheduleTest, RunPipelineStopsAtTheFirstFailureAndCancelsBackends) {
+  SharedLog log;
+  LoggedSource source("source", {-1}, log);
+  LoggedJoin join(log);
+  LoggedSum sink(log, /*blocking_backend=*/true);
+  Pipeline pipeline("Logged", {{&source, {&join}}}, &sink);
+  auto exec = Compile(pipeline, 2);
+
+  TypeParam holder;
+  auto result = RunPipeline(holder.scheduler, exec, holder.scheduler.MakeTaskContext());
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.status().message(), "source failed");
+  for (const auto& entry : log.Entries()) {
+    EXPECT_FALSE(entry.starts_with("implicit")) << entry;
+    EXPECT_FALSE(entry.starts_with("sink frontend")) << entry;
+  }
+}
+
+/// Blocks until the data its backend fetches has arrived; the backend fails instead of
+/// fetching it.
+class StarvedSource final : public SourceOp {
+ public:
+  PipelineSource Source() override {
+    return [this](const TaskContext& task_ctx, ThreadId) -> OpResult {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (resumer_ == nullptr) {
+        ARROW_ASSIGN_OR_RAISE(resumer_, task_ctx.resumer_factory());
+      }
+      if (resumer_->IsResumed()) {
+        return OpOutput::Finished();
+      }
+      return OpOutput::Blocked(resumer_);
+    };
+  }
+  std::optional<TaskGroup> Backend() override {
+    Task task("Fetch",
+              [](const TaskContext&, TaskId) -> Result<TaskStatus> {
+                std::this_thread::sleep_for(kShortSleep);  // the stage blocks first
+                return Status::IOError("fetch failed");
+              },
+              {TaskHint::Type::IO});
+    return TaskGroup("Fetch", std::move(task), 1);
+  }
+
+ private:
+  std::mutex mutex_;
+  std::shared_ptr<Resumer> resumer_;
+};
+
+// Without the backend's failure cancelling the stage, the stage waits forever for the
+// data; without cancelling the sink's backend, RunPipeline never returns either.
+TYPED_TEST(ScheduleTest, RunPipelineReportsABackendThatFailsWhileTheStageWaitsForIt) {
+  SharedLog log;
+  StarvedSource source;
+  LoggedSum sink(log, /*blocking_backend=*/true);
+  Pipeline pipeline("Starved", {{&source, {}}}, &sink);
+  auto exec = Compile(pipeline, 2);
+
+  TypeParam holder;
+  auto result = RunPipeline(holder.scheduler, exec, holder.scheduler.MakeTaskContext());
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.status().message(), "fetch failed");
+}
+
+/// Blocks forever on a resumer nothing resumes; counts its calls.
+class StuckSource final : public SourceOp {
+ public:
+  PipelineSource Source() override {
+    return [this](const TaskContext& task_ctx, ThreadId) -> OpResult {
+      ++calls;
+      ARROW_ASSIGN_OR_RAISE(auto resumer, task_ctx.resumer_factory());
+      return OpOutput::Blocked(std::move(resumer));
+    };
+  }
+  std::atomic<int> calls = 0;
+};
+
+TYPED_TEST(ScheduleTest, ACancelledTokenStopsARunningPipeline) {
+  SharedLog log;
+  StuckSource source;
+  LoggedSum sink(log, /*blocking_backend=*/true);
+  Pipeline pipeline("Stuck", {{&source, {}}}, &sink);
+  auto exec = Compile(pipeline, 2);
+
+  CancellationToken cancel;
+  std::thread canceller([&] {
+    while (source.calls < 2) {  // both lanes are blocked
+      std::this_thread::yield();
+    }
+    cancel.Cancel();
+  });
+  TypeParam holder;
+  auto result =
+      RunPipeline(holder.scheduler, exec, holder.scheduler.MakeTaskContext(), cancel);
+  canceller.join();
+  ASSERT_OK(result);
+  EXPECT_TRUE(result->IsCancelled()) << result->ToString();
+}
+
+TYPED_TEST(ScheduleTest, ATokenCancelledBeforeTheRunStartsNothing) {
+  SharedLog log;
+  StuckSource source;
+  LoggedSum sink(log, /*blocking_backend=*/true);
+  Pipeline pipeline("Stuck", {{&source, {}}}, &sink);
+  auto exec = Compile(pipeline, 2);
+
+  CancellationToken cancel;
+  cancel.Cancel();
+  TypeParam holder;
+  auto result =
+      RunPipeline(holder.scheduler, exec, holder.scheduler.MakeTaskContext(), cancel);
+  ASSERT_OK(result);
+  EXPECT_TRUE(result->IsCancelled()) << result->ToString();
+  EXPECT_EQ(source.calls, 0);
+  EXPECT_TRUE(log.Entries().empty());
+}
+
+/// A source whose `Frontend()` throws.
+class ThrowingFrontendSource final : public SourceOp {
+ public:
+  PipelineSource Source() override {
+    return [](const TaskContext&, ThreadId) -> OpResult { return OpOutput::Finished(); };
+  }
+  std::vector<TaskGroup> Frontend() override { throw std::runtime_error("no frontend"); }
+};
+
+TYPED_TEST(ScheduleTest, RunPipelineReportsAnOperatorHookThatThrows) {
+  SharedLog log;
+  ThrowingFrontendSource source;
+  LoggedSum sink(log, /*blocking_backend=*/true);
+  Pipeline pipeline("Throwing", {{&source, {}}}, &sink);
+  auto exec = Compile(pipeline, 1);
+
+  TypeParam holder;
+  auto result = RunPipeline(holder.scheduler, exec, holder.scheduler.MakeTaskContext());
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.status().message(), "RunPipeline: operator hook threw: no frontend");
+}
+
+/// A source with no rows whose backend is `backend`.
+class SourceWithBackend final : public SourceOp {
+ public:
+  explicit SourceWithBackend(TaskGroup backend) : backend_(std::move(backend)) {}
+  PipelineSource Source() override {
+    return [](const TaskContext&, ThreadId) -> OpResult { return OpOutput::Finished(); };
+  }
+  std::optional<TaskGroup> Backend() override { return backend_; }
+
+ private:
+  TaskGroup backend_;
+};
+
+// The stage finishes at once, and RunPipeline waits for the first backend, which runs
+// until cancelled, when the second one fails. The run reports the second one's error,
+// not the `Cancelled` of the first one, which that failure caused.
+TYPED_TEST(ScheduleTest, RunPipelineReportsTheBackendThatFailedNotOneItCancelled) {
+  SharedLog log;
+  SourceWithBackend waiting(LoggingGroup("waiting backend", log, /*block=*/true));
+  Task fail("Fail",
+            [](const TaskContext&, TaskId) -> Result<TaskStatus> {
+              std::this_thread::sleep_for(kShortSleep);  // after the stage finished
+              return Status::IOError("second backend failed");
+            },
+            {TaskHint::Type::IO});
+  SourceWithBackend failing(TaskGroup("Fail", std::move(fail), 1));
+  LoggedSum sink(log, /*blocking_backend=*/false);
+  Pipeline pipeline("TwoBackends", {{&waiting, {}}, {&failing, {}}}, &sink);
+  auto exec = Compile(pipeline, 1);
+
+  TypeParam holder;
+  auto result = RunPipeline(holder.scheduler, exec, holder.scheduler.MakeTaskContext());
+  ASSERT_FALSE(result.ok()) << result->ToString();
+  EXPECT_EQ(result.status().message(), "second backend failed");
+}
+
+// Two pipelines run at once on two threads (say, both sides of a join) with one token.
+// Cancelling it stops both; with one slot per token, only the run registered last
+// would stop.
+TYPED_TEST(ScheduleTest, OneTokenStopsEveryRunUsingIt) {
+  SharedLog log;
+  StuckSource left_source;
+  StuckSource right_source;
+  LoggedSum left_sink(log, /*blocking_backend=*/false);
+  LoggedSum right_sink(log, /*blocking_backend=*/false);
+  Pipeline left("Left", {{&left_source, {}}}, &left_sink);
+  Pipeline right("Right", {{&right_source, {}}}, &right_sink);
+  auto left_exec = Compile(left, 1);
+  auto right_exec = Compile(right, 1);
+
+  TypeParam holder;
+  const auto task_ctx = holder.scheduler.MakeTaskContext();
+  CancellationToken cancel;
+  Result<TaskStatus> left_result = Status::UnknownError("did not run");
+  Result<TaskStatus> right_result = Status::UnknownError("did not run");
+  std::thread left_run(
+      [&] { left_result = RunPipeline(holder.scheduler, left_exec, task_ctx, cancel); });
+  std::thread right_run([&] {
+    right_result = RunPipeline(holder.scheduler, right_exec, task_ctx, cancel);
+  });
+  while (left_source.calls < 1 || right_source.calls < 1) {  // both runs are blocked
+    std::this_thread::yield();
+  }
+  cancel.Cancel();
+  left_run.join();
+  right_run.join();
+  ASSERT_OK(left_result);
+  EXPECT_TRUE(left_result->IsCancelled()) << left_result->ToString();
+  ASSERT_OK(right_result);
+  EXPECT_TRUE(right_result->IsCancelled()) << right_result->ToString();
+}
+
+// Destroying a handle that was not waited for cancels its group, on every scheduler:
+// the destructor returns although the group is blocked on a resumer nothing resumes,
+// and the group ends and is freed. (NaiveParallel's and ParallelCoro's handles used to
+// block forever; AsyncDualPool's left the group behind.)
+TYPED_TEST(ScheduleTest, DroppingAHandleCancelsItsGroup) {
+  auto alive = std::make_shared<int>(0);
+  const std::weak_ptr<int> freed = alive;
+  std::atomic<bool> blocked = false;
+  Task task("Stuck",
+            [alive = std::move(alive), &blocked](const TaskContext& task_ctx,
+                                                 TaskId) -> Result<TaskStatus> {
+              ARROW_ASSIGN_OR_RAISE(auto resumer, task_ctx.resumer_factory());
+              ARROW_ASSIGN_OR_RAISE(auto awaiter, task_ctx.awaiter_factory({resumer}));
+              blocked = true;
+              return TaskStatus::Blocked(std::move(awaiter));
+            });
+
+  TypeParam holder;
+  {
+    auto handle = holder.scheduler.ScheduleTaskGroup(
+        TaskGroup("Stuck", std::move(task), 1), holder.scheduler.MakeTaskContext());
+    // A SequentialCoroScheduler group runs only while a thread waits for it.
+    if constexpr (!std::is_same_v<TypeParam, SequentialCoroSchedulerHolder>) {
+      while (!blocked) {
+        std::this_thread::yield();
+      }
+    }
+  }
+  for (int i = 0; i < 500 && !freed.expired(); ++i) {
+    std::this_thread::sleep_for(kTinySleep);
+  }
+  EXPECT_TRUE(freed.expired());
+}
+
+// --- Failures are reported in the order they happen ---------------------------------
+
+/// What `FailsWhileALaneIsBusy` and `FailsWhenTheStageDid` share.
+struct RootCause {
+  /// SequentialCoro runs one task instance at a time, so lane 1 cannot stay in a step
+  /// while the others run: it blocks instead, which the stage's cancellation ends after
+  /// the backend's next step.
+  bool sequential;
+  std::atomic<bool> lane1_busy = false;
+  std::atomic<bool> stage_failed = false;
+  std::atomic<bool> backend_failed = false;
+};
+
+/// Lane 0 fails while lane 1 is still busy, and stays busy until the backend failed.
+class FailsWhileALaneIsBusy final : public SourceOp {
+ public:
+  explicit FailsWhileALaneIsBusy(RootCause& state) : state_(state) {}
+  PipelineSource Source() override {
+    return [this](const TaskContext& task_ctx, ThreadId lane) -> OpResult {
+      if (lane == 0) {
+        if (!state_.lane1_busy) {
+          return OpOutput::SourcePipeHasMore(Rows(0));
+        }
+        state_.stage_failed = true;
+        return Status::Invalid("the root cause");
+      }
+      state_.lane1_busy = true;
+      if (state_.sequential) {
+        ARROW_ASSIGN_OR_RAISE(auto resumer, task_ctx.resumer_factory());
+        return OpOutput::Blocked(std::move(resumer));
+      }
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (!state_.backend_failed && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      std::this_thread::sleep_for(kShortSleep);
+      return OpOutput::Finished();
+    };
+  }
+
+ private:
+  RootCause& state_;
+};
+
+/// Its backend fails because the stage did (it stopped receiving data, say).
+class FailsWhenTheStageDid final : public SinkOp {
+ public:
+  explicit FailsWhenTheStageDid(RootCause& state) : state_(state) {}
+  PipelineSink Sink() override {
+    return [](const TaskContext&, ThreadId, std::optional<Batch>) -> OpResult {
+      return OpOutput::PipeSinkNeedsMore();
+    };
+  }
+  std::optional<TaskGroup> Backend() override {
+    Task task("Writer",
+              [this](const TaskContext&, TaskId) -> Result<TaskStatus> {
+                if (!state_.stage_failed) {
+                  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                  return TaskStatus::Continue();
+                }
+                if (!state_.sequential) {
+                  // Well after the stage's failure was recorded.
+                  std::this_thread::sleep_for(kShortSleep);
+                }
+                state_.backend_failed = true;
+                return Status::IOError("a consequence");
+              },
+              {TaskHint::Type::IO});
+    return TaskGroup("Writer", std::move(task), 1);
+  }
+
+ private:
+  RootCause& state_;
+};
+
+// The stage fails first, and the backend fails because of it; but the stage ends
+// last, once its busy lane is done. The run reports the stage's error: the failure
+// that happened first, not the group that ended first.
+TYPED_TEST(ScheduleTest, RunPipelineReportsTheFailureThatHappenedFirst) {
+  RootCause state{std::is_same_v<TypeParam, SequentialCoroSchedulerHolder>};
+  FailsWhileALaneIsBusy source(state);
+  FailsWhenTheStageDid sink(state);
+  Pipeline pipeline("RootCause", {{&source, {}}}, &sink);
+  auto exec = Compile(pipeline, 2);
+
+  TypeParam holder;
+  auto result = RunPipeline(holder.scheduler, exec, holder.scheduler.MakeTaskContext());
+  ASSERT_FALSE(result.ok()) << result->ToString();
+  EXPECT_EQ(result.status().message(), "the root cause");
+  EXPECT_TRUE(state.backend_failed);
+}
+
+// A scheduler calls `OnFirstFailure` hooks once, when the first task instance fails,
+// and at once for a hook registered after that; never for a group that finishes.
+TYPED_TEST(ScheduleTest, OnFirstFailureRunsOnceWhenATaskFails) {
+  TypeParam holder;
+  std::atomic<bool> fail = false;
+  Task task("FailOnRequest", [&fail](const TaskContext&, TaskId) -> Result<TaskStatus> {
+    if (!fail) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      return TaskStatus::Continue();
+    }
+    return Status::Invalid("failed");
+  });
+  auto handle = holder.scheduler.ScheduleTaskGroup(
+      TaskGroup("FailOnRequest", std::move(task), 3), holder.scheduler.MakeTaskContext());
+  std::atomic<int> before = 0;
+  holder.scheduler.OnFirstFailure(handle, [&before] { ++before; });
+  fail = true;
+  ASSERT_FALSE(holder.scheduler.WaitTaskGroup(handle).ok());
+  EXPECT_EQ(before, 1);
+  int after = 0;
+  holder.scheduler.OnFirstFailure(handle, [&after] { ++after; });
+  EXPECT_EQ(after, 1);
+
+  Task finish("Finish", [](const TaskContext&, TaskId) -> Result<TaskStatus> {
+    return TaskStatus::Finished();
+  });
+  auto finished = holder.scheduler.ScheduleTaskGroup(
+      TaskGroup("Finish", std::move(finish), 3), holder.scheduler.MakeTaskContext());
+  int never = 0;
+  holder.scheduler.OnFirstFailure(finished, [&never] { ++never; });
+  ASSERT_OK(holder.scheduler.WaitTaskGroup(finished));
+  EXPECT_EQ(never, 0);
+}
+
+// Waiting for a group twice is an error (std::future::get would be undefined), except
+// on SequentialCoro, where any number of waits return the group's result.
+TYPED_TEST(ScheduleTest, WaitingTwiceIsAnErrorNotUndefined) {
+  TypeParam holder;
+  Task task("Finish", [](const TaskContext&, TaskId) -> Result<TaskStatus> {
+    return TaskStatus::Finished();
+  });
+  auto handle = holder.scheduler.ScheduleTaskGroup(
+      TaskGroup("Finish", std::move(task), 2), holder.scheduler.MakeTaskContext());
+  ASSERT_OK_AND_ASSIGN(auto first, holder.scheduler.WaitTaskGroup(handle));
+  EXPECT_TRUE(first.IsFinished());
+  auto second = holder.scheduler.WaitTaskGroup(handle);
+  if constexpr (std::is_same_v<TypeParam, SequentialCoroSchedulerHolder>) {
+    ASSERT_OK(second);
+    EXPECT_TRUE(second->IsFinished());
+  } else {
+    ASSERT_FALSE(second.ok());
+    EXPECT_TRUE(second.status().IsInvalid()) << second.status().ToString();
+  }
+}
+
+// A SequentialCoro group without task instances completes on the engine: its
+// continuation runs once, not while a task instance of another group runs, and every
+// thread waiting for it gets its result. (Each waiter used to finalize it itself; the
+// second read an empty result while the first ran the continuation.)
+TEST(SequentialCoroTest, AGroupWithoutTasksCompletesOnTheEngine) {
+  SequentialCoroScheduler scheduler;
+  std::atomic<bool> in_task = false;
+  Task busy("Busy", [&in_task](const TaskContext&, TaskId) -> Result<TaskStatus> {
+    in_task = true;
+    std::this_thread::sleep_for(kShortSleep);
+    in_task = false;
+    return TaskStatus::Finished();
+  });
+  auto busy_handle = scheduler.ScheduleTaskGroup(TaskGroup("Busy", std::move(busy), 1),
+                                                 scheduler.MakeTaskContext());
+  std::thread driver([&] { ASSERT_OK(scheduler.WaitTaskGroup(busy_handle)); });
+  while (!in_task) {
+    std::this_thread::yield();
+  }
+
+  std::atomic<int> runs = 0;
+  std::atomic<bool> overlapped = false;
+  Continuation cont("Cont", [&](const TaskContext&) -> Result<TaskStatus> {
+    overlapped = overlapped || in_task;
+    ++runs;
+    std::this_thread::sleep_for(kShortSleep);  // the other waiter arrives meanwhile
+    return Status::Invalid("from the continuation");
+  });
+  Task none("None", [](const TaskContext&, TaskId) -> Result<TaskStatus> {
+    return TaskStatus::Finished();
+  });
+  auto handle = scheduler.ScheduleTaskGroup(
+      TaskGroup("NoTasks", std::move(none), 0, std::move(cont)),
+      scheduler.MakeTaskContext());
+  std::vector<Result<TaskStatus>> results(3, Status::UnknownError("did not wait"));
+  std::vector<std::thread> waiters;
+  for (auto& result : results) {
+    waiters.emplace_back([&, &out = result] { out = scheduler.WaitTaskGroup(handle); });
+  }
+  for (auto& waiter : waiters) {
+    waiter.join();
+  }
+  driver.join();
+  EXPECT_EQ(runs, 1);
+  EXPECT_FALSE(overlapped);
+  for (const auto& result : results) {
+    ASSERT_FALSE(result.ok());
+    EXPECT_EQ(result.status().message(), "from the continuation");
+  }
 }
 
 }  // namespace bp::schedule::test

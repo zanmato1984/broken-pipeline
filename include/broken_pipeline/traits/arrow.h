@@ -22,6 +22,7 @@
 /// and link libraries in their build system.
 
 #include <memory>
+#include <string_view>
 
 #include <arrow/record_batch.h>
 #include <arrow/result.h>
@@ -33,12 +34,18 @@ namespace bp::traits::arrow {
 ///
 /// - `Batch` is an `arrow::RecordBatch`.
 /// - `Status` / `Result<T>` are Arrow's transport types.
+/// - An operator that breaks the `OpOutput` protocol fails its plan with
+///   `arrow::Status::Invalid` (see `bp::detail::ProtocolViolation`).
 struct Traits {
   using Batch = std::shared_ptr<::arrow::RecordBatch>;
   using Status = ::arrow::Status;
 
   template <class T>
   using Result = ::arrow::Result<T>;
+
+  static Status ProtocolError(std::string_view message) {
+    return Status::Invalid("operator protocol violation: ", message);
+  }
 };
 
 }  // namespace bp::traits::arrow

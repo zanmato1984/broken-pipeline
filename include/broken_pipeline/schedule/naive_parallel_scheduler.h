@@ -23,22 +23,32 @@
 /// examples, and as a reference implementation.
 
 #include "detail/callback_resumer.h"
+#include "detail/cancel_on_drop.h"
 #include "detail/conditional_awaiter.h"
 #include "traits.h"
 
 #include <cstddef>
+#include <functional>
 #include <future>
 #include <memory>
 #include <vector>
+
+namespace bp::schedule::detail {
+class GroupCancellation;
+}  // namespace bp::schedule::detail
 
 namespace bp::schedule {
 
 /// @brief Minimal scheduler that runs each Task instance in a std::async thread.
 ///
 /// Behavior overview:
-/// - Uses `detail::CallbackResumer` and `detail::ConditionalAwaiter` to block when tasks are `Blocked`.
+/// - Uses `detail::CallbackResumer` and `detail::ConditionalAwaiter` to block when tasks
+/// are `Blocked`.
 /// - Executes each task instance in its own `std::async` future.
 /// - Aggregates per-task results and optionally invokes the TaskGroup continuation.
+/// - The first task instance to fail (return an error or throw) cancels the group: task
+///   instances still waiting on an awaiter are woken and, like every task instance not
+///   yet finished, end with `TaskStatus::Cancelled()` instead of running again.
 ///
 /// This scheduler does not provide work stealing or dedicated CPU/IO pools; it is
 /// best suited to small test cases or as a reference for integrating a richer
@@ -58,26 +68,46 @@ class NaiveParallelScheduler {
   struct TaskGroupHandle {
     std::future<Result<TaskStatus>> future;
     std::shared_ptr<std::vector<TaskStatus>> statuses;
+    /// Cancels the group, see `CancelTaskGroup`.
+    std::shared_ptr<detail::GroupCancellation> cancellation;
+    /// Destroying a handle that was not waited for cancels its group, then waits for
+    /// the group's threads to exit (as `future`'s destructor does).
+    detail::CancelOnDrop cancel_on_drop;
   };
 
   /// @brief Schedule all tasks in a TaskGroup and return a handle for completion.
   ///
-  /// If `statuses` is non-null, per-task status traces are appended to it.
+  /// If `statuses` is non-null, per-task status traces are appended to it; it must
+  /// outlive the group (wait for the group before destroying it).
   TaskGroupHandle ScheduleTaskGroup(const TaskGroup& group, TaskContext task_ctx,
                                     std::vector<TaskStatus>* statuses = nullptr) const;
 
   /// @brief Wait for a scheduled TaskGroup to finish and return its final status.
+  ///
+  /// A group is waited for once, by one thread: waiting again returns an error.
   Result<TaskStatus> WaitTaskGroup(TaskGroupHandle& handle) const;
 
+  /// @brief Cancels a scheduled TaskGroup: no task instance runs another step, and those
+  /// waiting on an awaiter are woken. Each task instance not yet done ends with
+  /// `TaskStatus::Cancelled()`, so the group does too unless one failed. Still wait
+  /// for the group (`WaitTaskGroup`) before releasing what its tasks use. Thread-safe;
+  /// cancelling a finished group has no effect.
+  void CancelTaskGroup(const TaskGroupHandle& handle) const;
+
+  /// @brief Calls `hook` once, as soon as a task instance of the group fails (returns
+  /// an error or throws): on the thread that runs that task instance, before the group
+  /// is cancelled, or at once on this thread if one failed already. Never called if
+  /// none fails (an error from the group's continuation is reported only by
+  /// `WaitTaskGroup`). `hook` must be quick and must not wait for a group. Thread-safe.
+  ///
+  /// `RunPipeline` uses it to report the failure that happened first, rather than the
+  /// group that ended first.
+  void OnFirstFailure(const TaskGroupHandle& handle, std::function<void()> hook) const;
+
   /// @brief Convenience helper to schedule a TaskGroup and wait for completion.
-  Result<TaskStatus> ScheduleAndWait(const TaskGroup& group, const void* context = nullptr,
+  Result<TaskStatus> ScheduleAndWait(const TaskGroup& group,
+                                     const void* context = nullptr,
                                      std::vector<TaskStatus>* statuses = nullptr) const;
-
- private:
-  using ConcreteTask = std::future<Result<TaskStatus>>;
-
-  ConcreteTask MakeTask(const Task& task, const TaskContext& task_ctx, TaskId task_id,
-                        std::shared_ptr<std::vector<TaskStatus>> status_log) const;
 };
 
 }  // namespace bp::schedule

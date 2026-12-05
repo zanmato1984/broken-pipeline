@@ -19,10 +19,11 @@
 /// @brief Folly-based dual-pool scheduler for Broken Pipeline task groups.
 ///
 /// This scheduler binds to Folly executors, routes CPU-bound work to a CPU pool,
-/// IO-bound work to an IO pool, and integrates with `detail::CallbackResumer`/`detail::FutureAwaiter`
-/// for blocked tasks.
+/// IO-bound work to an IO pool, and integrates with
+/// `detail::CallbackResumer`/`detail::FutureAwaiter` for blocked tasks.
 
 #include "detail/callback_resumer.h"
+#include "detail/cancel_on_drop.h"
 #include "detail/future_awaiter.h"
 #include "traits.h"
 
@@ -30,6 +31,7 @@
 #include <folly/futures/Future.h>
 
 #include <cstddef>
+#include <functional>
 #include <future>
 #include <memory>
 #include <vector>
@@ -39,23 +41,35 @@ class CPUThreadPoolExecutor;
 class IOThreadPoolExecutor;
 }  // namespace folly
 
+namespace bp::schedule::detail {
+class GroupCancellation;
+}  // namespace bp::schedule::detail
+
 namespace bp::schedule {
 
 /// @brief Production-oriented scheduler using separate CPU and IO pools.
 ///
 /// Behavior overview:
-/// - Uses `detail::CallbackResumer` and `detail::FutureAwaiter` to suspend and resume blocked tasks.
+/// - Uses `detail::CallbackResumer` and `detail::FutureAwaiter` to suspend and resume
+/// blocked tasks.
 /// - Routes tasks to the IO pool when `TaskHint::Type::IO` is set.
 /// - Treats `TaskStatus::Yield()` as a handoff point to the IO pool for a single
 ///   step, then resumes normal scheduling.
+/// - After `TaskStatus::Continue()`, up to 16 further steps run in place on the same
+///   worker; then the task goes back through its executor's queue behind other work.
+///   (A trip through the queue costs more than a typical step.)
 /// - Aggregates per-task results and optionally invokes the TaskGroup continuation.
+/// - The first task instance to fail (return an error or throw) cancels the group: task
+///   instances still waiting on an awaiter are woken and, like every task instance not
+///   yet finished, end with `TaskStatus::Cancelled()` instead of running again.
 ///
 /// The scheduler can either own its executors (constructed with thread counts) or
 /// attach to externally managed Folly executors.
 class AsyncDualPoolScheduler {
  public:
   /// @brief Construct and own CPU/IO thread pools.
-  explicit AsyncDualPoolScheduler(std::size_t cpu_threads = 1, std::size_t io_threads = 1);
+  explicit AsyncDualPoolScheduler(std::size_t cpu_threads = 1,
+                                  std::size_t io_threads = 1);
 
   /// @brief Bind to externally managed Folly executors.
   AsyncDualPoolScheduler(folly::Executor* cpu_executor, folly::Executor* io_executor);
@@ -64,8 +78,12 @@ class AsyncDualPoolScheduler {
 
   AsyncDualPoolScheduler(const AsyncDualPoolScheduler&) = delete;
   AsyncDualPoolScheduler& operator=(const AsyncDualPoolScheduler&) = delete;
-  AsyncDualPoolScheduler(AsyncDualPoolScheduler&&) noexcept = default;
-  AsyncDualPoolScheduler& operator=(AsyncDualPoolScheduler&&) noexcept = default;
+  /// Moving is safe while task groups run: they hold the executors, not the scheduler.
+  /// A moved-from scheduler must not schedule anything. Destroying a scheduler that owns
+  /// its pools joins them, so do it only after every task group it scheduled has
+  /// finished.
+  AsyncDualPoolScheduler(AsyncDualPoolScheduler&&) noexcept;
+  AsyncDualPoolScheduler& operator=(AsyncDualPoolScheduler&&) noexcept;
 
   /// @brief Create a TaskContext configured with future-based resumers/awaiters.
   TaskContext MakeTaskContext(const void* context = nullptr) const;
@@ -77,27 +95,52 @@ class AsyncDualPoolScheduler {
   struct TaskGroupHandle {
     folly::SemiFuture<Result<TaskStatus>> future;
     std::shared_ptr<std::vector<TaskStatus>> statuses;
+    /// Cancels the group, see `CancelTaskGroup`.
+    std::shared_ptr<detail::GroupCancellation> cancellation;
+    /// Destroying a handle that was not waited for cancels its group, which ends on
+    /// the executors; the destructor does not wait for it.
+    detail::CancelOnDrop cancel_on_drop;
   };
 
   /// @brief Schedule all tasks in a TaskGroup and return a handle for completion.
   ///
-  /// If `statuses` is non-null, per-task status traces are appended to it.
+  /// If `statuses` is non-null, per-task status traces are appended to it; it must
+  /// outlive the group (wait for the group before destroying it).
   TaskGroupHandle ScheduleTaskGroup(const TaskGroup& group, TaskContext task_ctx,
                                     std::vector<TaskStatus>* statuses = nullptr);
 
   /// @brief Wait for a scheduled TaskGroup to finish and return its final status.
+  ///
+  /// A group is waited for once, by one thread: waiting again returns an error.
   Result<TaskStatus> WaitTaskGroup(TaskGroupHandle& handle) const;
 
+  /// @brief Cancels a scheduled TaskGroup: no task instance runs another step, and those
+  /// waiting on an awaiter are woken. Each task instance not yet done ends with
+  /// `TaskStatus::Cancelled()`, so the group does too unless one failed. Still wait
+  /// for the group (`WaitTaskGroup`) before releasing what its tasks use. Thread-safe;
+  /// cancelling a finished group has no effect.
+  void CancelTaskGroup(const TaskGroupHandle& handle) const;
+
+  /// @brief Calls `hook` once, as soon as a task instance of the group fails (returns
+  /// an error or throws): on the thread that runs that task instance, before the group
+  /// is cancelled, or at once on this thread if one failed already. Never called if
+  /// none fails (an error from the group's continuation is reported only by
+  /// `WaitTaskGroup`). `hook` must be quick and must not wait for a group. Thread-safe.
+  ///
+  /// `RunPipeline` uses it to report the failure that happened first, rather than the
+  /// group that ended first.
+  void OnFirstFailure(const TaskGroupHandle& handle, std::function<void()> hook) const;
+
   /// @brief Convenience helper to schedule a TaskGroup and wait for completion.
-  Result<TaskStatus> ScheduleAndWait(const TaskGroup& group, const void* context = nullptr,
+  Result<TaskStatus> ScheduleAndWait(const TaskGroup& group,
+                                     const void* context = nullptr,
                                      std::vector<TaskStatus>* statuses = nullptr);
 
  private:
   struct TaskState;
   using TaskFuture = folly::Future<Result<TaskStatus>>;
 
-  TaskFuture MakeTaskFuture(const Task& task, TaskContext task_ctx, TaskId task_id,
-                            std::shared_ptr<std::vector<TaskStatus>> status_log) const;
+  TaskFuture MakeTaskFuture(std::shared_ptr<TaskState> state) const;
 
   std::unique_ptr<folly::CPUThreadPoolExecutor> owned_cpu_executor_;
   std::unique_ptr<folly::IOThreadPoolExecutor> owned_io_executor_;

@@ -18,14 +18,14 @@
 ///
 /// @brief Single-threaded coroutine scheduler.
 ///
-/// This scheduler runs all task instances cooperatively on the calling thread
-/// using C++20 coroutines. No background threads are created.
+/// Runs task instances one at a time as C++20 coroutines, without creating threads.
 
 #include "detail/single_thread_awaiter.h"
 #include "detail/single_thread_resumer.h"
 #include "traits.h"
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -36,6 +36,21 @@ class SequentialCoroHandle;
 namespace bp::schedule {
 
 /// @brief Single-threaded scheduler using coroutine suspension.
+///
+/// Every task group scheduled by any `SequentialCoroScheduler` joins one process-wide
+/// engine with a single ready queue. The engine has no threads of its own: a thread
+/// blocked in `WaitTaskGroup()` drives it, resuming ready task instances of *every*
+/// scheduled group (one thread at a time; other waiting threads sleep until their group
+/// completes or take over driving). So at most one task instance runs at any moment,
+/// and a scheduled group makes progress only while some thread waits on a group.
+///
+/// A task instance that returns `TaskStatus::Continue()` goes to the back of the ready
+/// queue, so task instances interleave round-robin. A blocked task instance is resumed
+/// when its resumer fires, from any thread.
+///
+/// The first task instance to fail (return an error or throw) cancels the group: task
+/// instances still waiting on an awaiter are woken and, like every task instance not
+/// yet finished, end with `TaskStatus::Cancelled()` instead of running again.
 class SequentialCoroScheduler {
  public:
   SequentialCoroScheduler() = default;
@@ -50,14 +65,39 @@ class SequentialCoroScheduler {
   };
 
   /// @brief Schedule all tasks in a TaskGroup and return a handle for completion.
+  ///
+  /// If `statuses` is non-null, per-task status traces are appended to it; it must
+  /// outlive the group (wait for the group before destroying it).
   TaskGroupHandle ScheduleTaskGroup(const TaskGroup& group, TaskContext task_ctx,
                                     std::vector<TaskStatus>* statuses = nullptr) const;
 
   /// @brief Wait for a scheduled TaskGroup to finish and return its final status.
+  ///
+  /// Any number of threads may wait for a group, and waiting again returns the same
+  /// result.
   Result<TaskStatus> WaitTaskGroup(TaskGroupHandle& handle) const;
 
+  /// @brief Cancels a scheduled TaskGroup: no task instance runs another step, and those
+  /// waiting on an awaiter are woken. Each task instance not yet done ends with
+  /// `TaskStatus::Cancelled()`, so the group does too unless one failed. Still wait
+  /// for the group (`WaitTaskGroup`) before releasing what its tasks use. Thread-safe
+  /// (the group stops once a thread drives the engine); cancelling a finished group has
+  /// no effect.
+  void CancelTaskGroup(const TaskGroupHandle& handle) const;
+
+  /// @brief Calls `hook` once, as soon as a task instance of the group fails (returns
+  /// an error or throws): on the thread that runs that task instance, before the group
+  /// is cancelled, or at once on this thread if one failed already. Never called if
+  /// none fails (an error from the group's continuation is reported only by
+  /// `WaitTaskGroup`). `hook` must be quick and must not wait for a group. Thread-safe.
+  ///
+  /// `RunPipeline` uses it to report the failure that happened first, rather than the
+  /// group that ended first.
+  void OnFirstFailure(const TaskGroupHandle& handle, std::function<void()> hook) const;
+
   /// @brief Convenience helper to schedule a TaskGroup and wait for completion.
-  Result<TaskStatus> ScheduleAndWait(const TaskGroup& group, const void* context = nullptr,
+  Result<TaskStatus> ScheduleAndWait(const TaskGroup& group,
+                                     const void* context = nullptr,
                                      std::vector<TaskStatus>* statuses = nullptr);
 };
 

@@ -16,12 +16,15 @@
 
 /// @file single_thread_resumer.h
 ///
-/// @brief Mutex-based resumer for single-threaded coroutine schedulers.
+/// @brief Resumer for single-threaded coroutine schedulers.
 
+#include <broken_pipeline/schedule/detail/resume_callbacks.h>
 #include <broken_pipeline/task.h>
 
+#include <cstddef>
 #include <functional>
-#include <mutex>
+#include <memory>
+#include <utility>
 #include <vector>
 
 namespace bp::schedule::detail {
@@ -29,16 +32,38 @@ namespace bp::schedule::detail {
 /// @brief Resumer implementation tailored for single-threaded coroutine schedulers.
 class SingleThreadResumer final : public bp::Resumer {
  public:
-  using Callback = std::function<void()>;
+  using Callback = ResumeCallbacks::Callback;
 
-  void Resume() override;
-  bool IsResumed() const override;
-  void AddCallback(Callback cb);
+  /// @brief Marks the resumer resumed and runs its callbacks, once.
+  void Resume() override {
+    std::vector<Callback> callbacks;
+    if (!callbacks_.Fire(&callbacks)) {
+      return;
+    }
+    for (auto& cb : callbacks) {
+      cb();
+    }
+  }
+
+  bool IsResumed() const override { return callbacks_.Fired(); }
+
+  /// @brief Registers `cb` to run when the resumer is resumed, or runs it at once on
+  /// the caller's thread if it already was.
+  ///
+  /// `owner`, if set, is the awaiter `cb` notifies: `cb` is dropped once `owner` is
+  /// gone, so a resumer that stays pending does not collect callbacks of awaiters that
+  /// no longer exist.
+  void AddCallback(Callback cb, std::weak_ptr<const void> owner = {}) {
+    if (!callbacks_.Add(cb, std::move(owner)) && cb) {
+      cb();
+    }
+  }
+
+  /// @brief Callbacks registered and not yet run (for tests).
+  std::size_t NumPendingCallbacks() const { return callbacks_.NumPending(); }
 
  private:
-  mutable std::mutex mutex_;
-  bool resumed_{false};
-  std::vector<Callback> callbacks_;
+  ResumeCallbacks callbacks_;
 };
 
 }  // namespace bp::schedule::detail

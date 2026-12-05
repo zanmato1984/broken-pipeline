@@ -15,6 +15,7 @@
 #include <arrow/api.h>
 
 #include <broken_pipeline/schedule/naive_parallel_scheduler.h>
+#include <broken_pipeline/schedule/run_pipeline.h>
 #include <broken_pipeline/schedule/traits.h>
 
 #include <cstdint>
@@ -23,33 +24,32 @@
 #include <optional>
 
 #ifndef EXAMPLE_PIPELINE_NAME
-#define EXAMPLE_PIPELINE_NAME "arrow-example"
+#  define EXAMPLE_PIPELINE_NAME "arrow-example"
 #endif
 
 namespace example {
 
 using bp::schedule::Batch;
+using bp::schedule::NaiveParallelScheduler;
 using bp::schedule::OpOutput;
 using bp::schedule::OpResult;
-using bp::schedule::PipeOp;
 using bp::schedule::Pipeline;
 using bp::schedule::PipelineChannel;
 using bp::schedule::PipelineDrain;
 using bp::schedule::PipelinePipe;
 using bp::schedule::PipelineSink;
 using bp::schedule::PipelineSource;
+using bp::schedule::PipeOp;
 using bp::schedule::SinkOp;
 using bp::schedule::SourceOp;
 using bp::schedule::Status;
 using bp::schedule::TaskContext;
 using bp::schedule::TaskGroup;
 using bp::schedule::ThreadId;
-using bp::schedule::NaiveParallelScheduler;
 using Traits = bp::schedule::Traits;
-using PipelineExec = bp::PipelineExec<Traits>;
 
-bp::schedule::Result<Batch> MakeSingleRowBatch(const std::shared_ptr<arrow::Schema>& schema,
-                                               int32_t value) {
+bp::schedule::Result<Batch> MakeSingleRowBatch(
+    const std::shared_ptr<arrow::Schema>& schema, int32_t value) {
   arrow::Int32Builder builder;
   auto status = builder.Append(value);
   if (!status.ok()) {
@@ -148,65 +148,6 @@ class PrintSink final : public SinkOp {
   std::optional<int32_t> value_;
 };
 
-Status RunTaskGroup(const NaiveParallelScheduler& scheduler, const TaskGroup& group,
-                    const void* context) {
-  auto result = scheduler.ScheduleAndWait(group, context);
-  if (!result.ok()) {
-    return result.status();
-  }
-  if (result->IsCancelled()) {
-    return Status::Cancelled("TaskGroup cancelled");
-  }
-  if (!result->IsFinished()) {
-    return Status::Invalid("Unexpected TaskGroup status: " + result->ToString());
-  }
-  return Status::OK();
-}
-
-Status RunPipeline(const PipelineExec& exec, NaiveParallelScheduler& scheduler,
-                   const void* context) {
-  if (exec.Sink().backend.has_value()) {
-    auto status = RunTaskGroup(scheduler, *exec.Sink().backend, context);
-    if (!status.ok()) {
-      return status;
-    }
-  }
-
-  for (const auto& pipelinexe : exec.Pipelinexes()) {
-    auto source_execs = pipelinexe.SourceExecs();
-    for (auto& src_exec : source_execs) {
-      for (const auto& group : src_exec.frontend) {
-        auto status = RunTaskGroup(scheduler, group, context);
-        if (!status.ok()) {
-          return status;
-        }
-      }
-
-      if (src_exec.backend.has_value()) {
-        auto status = RunTaskGroup(scheduler, *src_exec.backend, context);
-        if (!status.ok()) {
-          return status;
-        }
-      }
-    }
-
-    auto group = pipelinexe.PipeExec().TaskGroup();
-    auto status = RunTaskGroup(scheduler, group, context);
-    if (!status.ok()) {
-      return status;
-    }
-  }
-
-  for (const auto& group : exec.Sink().frontend) {
-    auto status = RunTaskGroup(scheduler, group, context);
-    if (!status.ok()) {
-      return status;
-    }
-  }
-
-  return Status::OK();
-}
-
 }  // namespace example
 
 int main() {
@@ -228,11 +169,18 @@ int main() {
   std::size_t dop = 1;
   auto exec = bp::schedule::Compile(pipeline, dop);
 
+  // Runs the sink's backend, then each pipelinexe with its sources' frontends and
+  // backends, then the sink's frontends: the order the protocol prescribes.
   NaiveParallelScheduler scheduler;
   int context = 0;
-  auto status = RunPipeline(exec, scheduler, &context);
-  if (!status.ok()) {
-    std::cerr << status.ToString() << "\n";
+  auto result =
+      bp::schedule::RunPipeline(scheduler, exec, scheduler.MakeTaskContext(&context));
+  if (!result.ok()) {
+    std::cerr << result.status().ToString() << "\n";
+    return 1;
+  }
+  if (!result->IsFinished()) {
+    std::cerr << "pipeline ended with " << result->ToString() << "\n";
     return 1;
   }
 

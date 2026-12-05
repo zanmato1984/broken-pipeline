@@ -81,6 +81,8 @@ using SinkOp = bp::SinkOp<Traits>;
 using Pipeline = bp::Pipeline<Traits>;
 /// @brief Pipeline channel alias.
 using PipelineChannel = Pipeline::Channel;
+/// @brief Compiled pipeline alias.
+using PipelineExec = bp::PipelineExec<Traits>;
 
 /// @brief Compile helper alias for Arrow-backed Traits.
 using bp::Compile;

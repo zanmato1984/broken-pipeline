@@ -36,45 +36,60 @@ Result<std::shared_ptr<SingleThreadAwaiter>> SingleThreadAwaiter::MakeSingleThre
   for (auto& resumer : awaiter->resumers_) {
     auto casted = std::dynamic_pointer_cast<SingleThreadResumer>(resumer);
     if (casted == nullptr) {
-      assert(false && "SingleThreadAwaiter expects resumer type SingleThreadResumer");
       return Status::Invalid("SingleThreadAwaiter: unexpected resumer type");
     }
-    casted->AddCallback([awaiter]() { awaiter->NotifyReady(); });
+    // Weak: resumers must not keep their awaiter alive (that would be a cycle, leaked
+    // whenever a resumer never fires). Whoever waits on the awaiter owns it. The
+    // awaiter is also the callback's owner, so the resumer drops the callback once the
+    // awaiter is gone.
+    casted->AddCallback(
+        [weak = std::weak_ptr<SingleThreadAwaiter>(awaiter)]() {
+          if (auto awaiter = weak.lock()) {
+            awaiter->NotifyReady();
+          }
+        },
+        awaiter);
   }
   return awaiter;
 }
 
 void SingleThreadAwaiter::NotifyReady() {
-  ContinuationRecord record;
-  bool should_schedule = false;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    ++readies_;
-    if (readies_ < num_readies_) {
-      return;
-    }
-    if (!record_.has_value() || scheduled_) {
-      return;
-    }
-    scheduled_ = true;
-    record = std::move(*record_);
-    record_.reset();
-    should_schedule = true;
+  std::unique_lock<std::mutex> lock(mutex_);
+  ++readies_;
+  if (readies_ < num_readies_) {
+    return;
   }
-  if (should_schedule && record.continuation && record.schedule) {
+  ScheduleContinuationLocked(lock);
+}
+
+void SingleThreadAwaiter::Interrupt() {
+  std::unique_lock<std::mutex> lock(mutex_);
+  interrupted_ = true;
+  ScheduleContinuationLocked(lock);
+}
+
+void SingleThreadAwaiter::ScheduleContinuationLocked(std::unique_lock<std::mutex>& lock) {
+  if (!record_.has_value() || scheduled_) {
+    return;
+  }
+  scheduled_ = true;
+  ContinuationRecord record = std::move(*record_);
+  record_.reset();
+  lock.unlock();
+  if (record.continuation && record.schedule) {
     record.schedule(record.continuation);
   }
 }
 
 bool SingleThreadAwaiter::IsReady() const noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
-  return readies_ >= num_readies_;
+  return readies_ >= num_readies_ || interrupted_;
 }
 
 bool SingleThreadAwaiter::Suspend(ScheduleFn schedule,
                                   std::coroutine_handle<> continuation) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (readies_ >= num_readies_) {
+  if (readies_ >= num_readies_ || interrupted_) {
     return false;
   }
   assert(!record_.has_value());

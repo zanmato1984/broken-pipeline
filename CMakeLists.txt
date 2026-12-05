@@ -14,7 +14,7 @@
 
 cmake_minimum_required(VERSION 3.20)
 
-project(broken-pipeline VERSION 0.1.1 LANGUAGES CXX)
+project(broken-pipeline VERSION 0.2.0 LANGUAGES CXX)
 
 add_library(broken_pipeline INTERFACE)
 target_compile_features(broken_pipeline INTERFACE cxx_std_20)
@@ -26,9 +26,11 @@ add_library(broken_pipeline::broken_pipeline ALIAS broken_pipeline)
 
 option(BROKEN_PIPELINE_BUILD_SCHEDULE "Build broken_pipeline schedule library" OFF)
 option(BROKEN_PIPELINE_BUILD_TESTS "Build broken_pipeline tests" OFF)
+option(BROKEN_PIPELINE_BUILD_BENCHMARKS "Build broken_pipeline benchmarks" OFF)
 
 if(BROKEN_PIPELINE_BUILD_TESTS AND NOT BROKEN_PIPELINE_BUILD_SCHEDULE)
-  message(FATAL_ERROR "BROKEN_PIPELINE_BUILD_TESTS requires BROKEN_PIPELINE_BUILD_SCHEDULE=ON.")
+  message(STATUS "broken_pipeline: building core tests only (GoogleTest). "
+                 "Set BROKEN_PIPELINE_BUILD_SCHEDULE=ON to also build the Arrow/Folly tests.")
 endif()
 
 if(BROKEN_PIPELINE_BUILD_SCHEDULE)
@@ -38,6 +40,10 @@ endif()
 if(BROKEN_PIPELINE_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
+endif()
+
+if(BROKEN_PIPELINE_BUILD_BENCHMARKS)
+  add_subdirectory(benchmarks)
 endif()
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/install.cmake")

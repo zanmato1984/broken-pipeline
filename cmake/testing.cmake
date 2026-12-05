@@ -26,3 +26,14 @@ function(add_broken_pipeline_test TEST_NAME TEST_SRC)
   set_target_properties(${TEST_NAME} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/gtests")
   add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
 endfunction()
+
+# Tests of the header-only core: no Apache Arrow, Folly or glog required.
+function(add_broken_pipeline_core_test TEST_NAME TEST_SRC)
+  add_executable(${TEST_NAME} ${TEST_SRC})
+  target_link_libraries(
+    ${TEST_NAME}
+    PRIVATE broken_pipeline::broken_pipeline GTest::gtest GTest::gtest_main Threads::Threads)
+
+  set_target_properties(${TEST_NAME} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/gtests")
+  add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
+endfunction()

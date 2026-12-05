@@ -57,7 +57,8 @@ TEST(CallbackResumerTest, Interleaving) {
   std::atomic_bool cb1_called = false, cb2_called = false, cb3_called = false;
   resumer->AddCallback([&]() { cb1_called.store(true, std::memory_order_release); });
   resumer->AddCallback([&]() {
-    cb2_called.store(cb1_called.load(std::memory_order_acquire), std::memory_order_release);
+    cb2_called.store(cb1_called.load(std::memory_order_acquire),
+                     std::memory_order_release);
   });
   ASSERT_FALSE(resumer->IsResumed());
   ASSERT_FALSE(cb1_called.load(std::memory_order_acquire));
@@ -85,7 +86,8 @@ TEST(CallbackResumerTest, Interleaving2) {
   std::atomic_bool cb1_called = false, cb2_called = false, cb3_called = false;
   resumer->AddCallback([&]() { cb1_called.store(true, std::memory_order_release); });
   resumer->AddCallback([&]() {
-    cb2_called.store(cb1_called.load(std::memory_order_acquire), std::memory_order_release);
+    cb2_called.store(cb1_called.load(std::memory_order_acquire),
+                     std::memory_order_release);
   });
   ASSERT_FALSE(resumer->IsResumed());
   ASSERT_FALSE(cb1_called.load(std::memory_order_acquire));
@@ -110,8 +112,8 @@ TEST(CallbackResumerTest, Interleaving2) {
 
 TEST(ConditionalAwaiterTest, SingleWaitFirst) {
   std::shared_ptr<Resumer> resumer = std::make_shared<CallbackResumer>();
-  ASSERT_OK_AND_ASSIGN(auto awaiter,
-                       ConditionalAwaiter::MakeConditionalAwaiter(/*num_readies=*/1, {resumer}));
+  ASSERT_OK_AND_ASSIGN(auto awaiter, ConditionalAwaiter::MakeConditionalAwaiter(
+                                         /*num_readies=*/1, {resumer}));
 
   std::atomic_bool finished = false;
   auto future = std::async(std::launch::async, [&]() {
@@ -127,8 +129,8 @@ TEST(ConditionalAwaiterTest, SingleWaitFirst) {
 
 TEST(ConditionalAwaiterTest, SingleResumeFirst) {
   std::shared_ptr<Resumer> resumer = std::make_shared<CallbackResumer>();
-  ASSERT_OK_AND_ASSIGN(auto awaiter,
-                       ConditionalAwaiter::MakeConditionalAwaiter(/*num_readies=*/1, {resumer}));
+  ASSERT_OK_AND_ASSIGN(auto awaiter, ConditionalAwaiter::MakeConditionalAwaiter(
+                                         /*num_readies=*/1, {resumer}));
 
   resumer->Resume();
   auto future = std::async(std::launch::async, [&]() -> bool {
@@ -142,8 +144,8 @@ TEST(ConditionalAwaiterTest, SingleResumeFirst) {
 TEST(ConditionalAwaiterTest, Race) {
   for (std::size_t i = 0; i < kRaceRounds; ++i) {
     std::shared_ptr<Resumer> resumer = std::make_shared<CallbackResumer>();
-    ASSERT_OK_AND_ASSIGN(auto awaiter,
-                         ConditionalAwaiter::MakeConditionalAwaiter(/*num_readies=*/1, {resumer}));
+    ASSERT_OK_AND_ASSIGN(auto awaiter, ConditionalAwaiter::MakeConditionalAwaiter(
+                                           /*num_readies=*/1, {resumer}));
 
     std::atomic_bool resumer_ready = false, awaiter_ready = false, kickoff = false;
     auto resume_future = std::async(std::launch::async, [&]() {
@@ -174,8 +176,8 @@ TEST(ConditionalAwaiterTest, AnyWaitFirst) {
   for (auto& resumer : resumers) {
     resumer = std::make_shared<CallbackResumer>();
   }
-  ASSERT_OK_AND_ASSIGN(auto awaiter,
-                       ConditionalAwaiter::MakeConditionalAwaiter(/*num_readies=*/1, resumers));
+  ASSERT_OK_AND_ASSIGN(auto awaiter, ConditionalAwaiter::MakeConditionalAwaiter(
+                                         /*num_readies=*/1, resumers));
 
   std::atomic_bool finished = false;
   auto future = std::async(std::launch::async, [&]() {
@@ -202,8 +204,8 @@ TEST(ConditionalAwaiterTest, AnyReentrantWait) {
     resumer = std::make_shared<CallbackResumer>();
   }
 
-  ASSERT_OK_AND_ASSIGN(auto awaiter1,
-                       ConditionalAwaiter::MakeConditionalAwaiter(/*num_readies=*/1, resumers));
+  ASSERT_OK_AND_ASSIGN(auto awaiter1, ConditionalAwaiter::MakeConditionalAwaiter(
+                                          /*num_readies=*/1, resumers));
   resumers[lucky]->Resume();
   awaiter1->Wait();
   for (std::size_t i = 0; i < kManyResumers; ++i) {
@@ -215,8 +217,8 @@ TEST(ConditionalAwaiterTest, AnyReentrantWait) {
   }
 
   resumers[lucky] = std::make_shared<CallbackResumer>();
-  ASSERT_OK_AND_ASSIGN(auto awaiter2,
-                       ConditionalAwaiter::MakeConditionalAwaiter(/*num_readies=*/1, resumers));
+  ASSERT_OK_AND_ASSIGN(auto awaiter2, ConditionalAwaiter::MakeConditionalAwaiter(
+                                          /*num_readies=*/1, resumers));
   resumers[lucky]->Resume();
   awaiter2->Wait();
   for (std::size_t i = 0; i < kManyResumers; ++i) {
@@ -234,8 +236,8 @@ TEST(ConditionalAwaiterTest, AnyResumeFirst) {
     resumer = std::make_shared<CallbackResumer>();
     resumer->Resume();
   }
-  ASSERT_OK_AND_ASSIGN(auto awaiter,
-                       ConditionalAwaiter::MakeConditionalAwaiter(/*num_readies=*/1, resumers));
+  ASSERT_OK_AND_ASSIGN(auto awaiter, ConditionalAwaiter::MakeConditionalAwaiter(
+                                         /*num_readies=*/1, resumers));
 
   auto future = std::async(std::launch::async, [&]() -> bool {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -254,8 +256,8 @@ TEST(ConditionalAwaiterTest, LifeSpan) {
   for (auto& resumer : resumers) {
     resumer = std::make_shared<CallbackResumer>();
   }
-  ASSERT_OK_AND_ASSIGN(auto awaiter,
-                       ConditionalAwaiter::MakeConditionalAwaiter(/*num_readies=*/1, resumers));
+  ASSERT_OK_AND_ASSIGN(auto awaiter, ConditionalAwaiter::MakeConditionalAwaiter(
+                                         /*num_readies=*/1, resumers));
 
   std::atomic_bool finished = false;
   auto future = std::async(std::launch::async, [&]() {
@@ -275,6 +277,30 @@ TEST(ConditionalAwaiterTest, LifeSpan) {
     }
   }
   future.get();
+}
+
+// PipeExec hands a resumer that stays pending to every new awaiter while its lane blocks
+// again and again. The callbacks of awaiters that are gone must not pile up on it.
+TEST(ConditionalAwaiterTest, APendingResumerKeepsNoCallbacksOfAwaitersThatAreGone) {
+  auto pending = std::make_shared<detail::CallbackResumer>();
+  for (int i = 0; i < 10000; ++i) {
+    ASSERT_OK_AND_ASSIGN(
+        auto awaiter, detail::ConditionalAwaiter::MakeConditionalAwaiter(1, {pending}));
+  }
+  EXPECT_LT(pending->NumPendingCallbacks(), 32u);
+
+  // A live awaiter's callback stays, and runs.
+  ASSERT_OK_AND_ASSIGN(auto awaiter,
+                       detail::ConditionalAwaiter::MakeConditionalAwaiter(1, {pending}));
+  for (int i = 0; i < 100; ++i) {
+    ASSERT_OK_AND_ASSIGN(
+        auto gone, detail::ConditionalAwaiter::MakeConditionalAwaiter(1, {pending}));
+  }
+  bool called = false;
+  pending->AddCallback([&called] { called = true; });
+  pending->Resume();
+  EXPECT_TRUE(called);
+  EXPECT_EQ(pending->NumPendingCallbacks(), 0u);
 }
 
 }  // namespace bp::schedule::test

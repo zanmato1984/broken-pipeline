@@ -21,11 +21,13 @@
 /// `CallbackResumer` provides a thread-safe, callback-based implementation of
 /// `bp::Resumer` suitable for both blocking and async schedulers.
 
+#include <broken_pipeline/schedule/detail/resume_callbacks.h>
 #include <broken_pipeline/task.h>
 
-#include <atomic>
+#include <cstddef>
 #include <functional>
-#include <mutex>
+#include <memory>
+#include <utility>
 #include <vector>
 
 namespace bp::schedule::detail {
@@ -35,57 +37,43 @@ namespace bp::schedule::detail {
 /// - `Resume()` is idempotent and triggers all registered callbacks once.
 /// - `AddCallback()` registers a callback to fire on resume (or runs it
 ///   immediately if the resumer already fired).
-/// - `IsResumed()` is an atomic readiness check.
+/// - `IsResumed()` is a lock-free readiness check.
 ///
 /// This class is the concrete resumer primitive used by schedulers.
 class CallbackResumer : public bp::Resumer {
  public:
-  using Callback = std::function<void()>;
+  using Callback = ResumeCallbacks::Callback;
 
-  /// @brief Mark the resumer ready and invoke callbacks exactly once.
+  /// @brief Marks the resumer resumed and runs its callbacks, once.
   void Resume() override {
     std::vector<Callback> callbacks;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (ready_.load(std::memory_order_acquire)) {
-        return;
-      }
-      ready_.store(true, std::memory_order_release);
-      callbacks = std::move(callbacks_);
-      callbacks_.clear();
+    if (!callbacks_.Fire(&callbacks)) {
+      return;
     }
     for (auto& cb : callbacks) {
-      if (cb) {
-        cb();
-      }
-    }
-  }
-
-  bool IsResumed() const override { return ready_.load(std::memory_order_acquire); }
-
-  /// @brief Register a callback to run when the resumer becomes ready.
-  ///
-  /// If the resumer has already fired, the callback is invoked immediately on the
-  /// caller thread.
-  void AddCallback(Callback cb) {
-    bool call_now = false;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (ready_.load(std::memory_order_acquire)) {
-        call_now = true;
-      } else {
-        callbacks_.push_back(std::move(cb));
-      }
-    }
-    if (call_now && cb) {
       cb();
     }
   }
 
+  bool IsResumed() const override { return callbacks_.Fired(); }
+
+  /// @brief Registers `cb` to run when the resumer is resumed, or runs it at once on
+  /// the caller's thread if it already was.
+  ///
+  /// `owner`, if set, is the awaiter `cb` notifies: `cb` is dropped once `owner` is
+  /// gone, so a resumer that stays pending does not collect callbacks of awaiters that
+  /// no longer exist.
+  void AddCallback(Callback cb, std::weak_ptr<const void> owner = {}) {
+    if (!callbacks_.Add(cb, std::move(owner)) && cb) {
+      cb();
+    }
+  }
+
+  /// @brief Callbacks registered and not yet run (for tests).
+  std::size_t NumPendingCallbacks() const { return callbacks_.NumPending(); }
+
  private:
-  mutable std::mutex mutex_;
-  std::atomic_bool ready_{false};
-  std::vector<Callback> callbacks_;
+  ResumeCallbacks callbacks_;
 };
 
 }  // namespace bp::schedule::detail
