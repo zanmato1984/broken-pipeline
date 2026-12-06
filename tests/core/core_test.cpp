@@ -782,7 +782,8 @@ TEST(CoreCompileTest, StagesComeAfterEveryFeederOfASharedPipe) {
   // PX is fed in stages 0 (both channels), 1 (SQ -> R -> PX) and 2 (SR -> PX), so SX
   // runs in stage 3; PY is fed in stages 0 to 3, so SY runs in stage 4.
   using Names = std::vector<std::vector<std::string>>;
-  EXPECT_EQ(StageSources(exec),
+  // The checks below index the stages.
+  ASSERT_EQ(StageSources(exec),
             (Names{{"SrcA", "SrcB"}, {"SQ"}, {"SR"}, {"SX"}, {"SY"}}));
   auto pipes_of = [&](std::size_t stage_id) {
     std::vector<std::string> names;
@@ -807,6 +808,35 @@ TEST(CoreCompileTest, StagesComeAfterEveryFeederOfASharedPipe) {
   EXPECT_TRUE(stages[2].Drains(0, 0));  // SR: PX, PY
   EXPECT_FALSE(stages[2].Drains(0, 1));
   EXPECT_TRUE(stages[3].Drains(0, 0));  // SX: PY
+}
+
+// A shared pipe S followed by J, which has an implicit source: J's implicit source
+// starts only after every channel feeding J has ended, here one that only starts in a
+// later stage. Each pipe is drained in the last stage it runs in.
+TEST(CoreCompileTest, ImplicitSourceAfterASharedPipeWaitsForEveryFeedingChannel) {
+  ListSource src_a("SrcA"), src_b("SrcB");
+  SplittingPipe k("K", "SK"), s("S"), j("J", "SJ"), t("T");
+  SumSink sink;
+  // A: SrcA -> S -> J -> T;  B: SrcB -> K -> S -> J -> T.
+  bp::Pipeline<Traits> pipeline("P", {{&src_a, {&s, &j, &t}}, {&src_b, {&k, &s, &j, &t}}},
+                                &sink);
+
+  auto exec = bp::Compile(pipeline, /*dop=*/1);
+
+  // K's implicit source SK feeds S, and so J, in stage 1 (SK -> S -> J -> T). SJ must
+  // not start next to it: it runs in stage 2.
+  using Names = std::vector<std::vector<std::string>>;
+  ASSERT_EQ(StageSources(exec), (Names{{"SrcA", "SrcB"}, {"SK"}, {"SJ"}}));
+  // S and J run in stages 0 and 1, T in all three.
+  const auto& stages = exec.Pipelinexes();
+  EXPECT_FALSE(stages[0].Drains(0, 0) || stages[0].Drains(0, 1) ||
+               stages[0].Drains(0, 2));  // A: S, J, T
+  EXPECT_TRUE(stages[0].Drains(1, 0));   // B: K
+  EXPECT_FALSE(stages[0].Drains(1, 1) || stages[0].Drains(1, 2) ||
+               stages[0].Drains(1, 3));                           // B: S, J, T
+  EXPECT_TRUE(stages[1].Drains(0, 0) && stages[1].Drains(0, 1));  // SK: S, J
+  EXPECT_FALSE(stages[1].Drains(0, 2));                           // SK: T
+  EXPECT_TRUE(stages[2].Drains(0, 0));                            // SJ: T
 }
 
 void ExpectCompileError(const bp::Pipeline<Traits>& pipeline, std::size_t dop,
@@ -876,11 +906,41 @@ TEST_P(CoreTest, BlockedWithoutAResumerIsAProtocolViolation) {
 
 // --- Pipes shared by several channels --------------------------------------------
 
+/// The operator calls a test made, in order, as "<op>(<input>) -> <output>". A sink
+/// call shows only its input: the sinks here always ask for more.
+class CallLog {
+ public:
+  void Add(std::string call) { calls_.push_back(std::move(call)); }
+
+  /// The calls made since the last `Take`.
+  std::vector<std::string> Take() { return std::exchange(calls_, {}); }
+
+ private:
+  std::vector<std::string> calls_;
+};
+
+using Calls = std::vector<std::string>;
+
+/// An output as the log shows it: "PIPE_EVEN 1001", "BLOCKED", ...
+std::string Describe(const OpOutput& out) {
+  auto text = out.ToString();
+  if ((out.IsPipeEven() || out.IsSourcePipeHasMore() || out.IsFinished()) &&
+      out.GetBatch().has_value()) {
+    text += " " + std::to_string(*out.GetBatch());
+  }
+  return text;
+}
+
 /// Emits `values` on every lane; blocks first on a resumer the test resumes later.
+/// Logs its calls to `log`, if given.
 class BlockingListSource final : public bp::SourceOp<Traits> {
  public:
-  BlockingListSource(std::size_t dop, std::vector<long> values, bool block_first)
-      : values_(std::move(values)), lanes_(dop) {
+  BlockingListSource(std::size_t dop, std::vector<long> values, bool block_first,
+                     CallLog* log = nullptr, std::string name = {})
+      : bp::SourceOp<Traits>(std::move(name)),
+        values_(std::move(values)),
+        lanes_(dop),
+        log_(log) {
     for (auto& lane : lanes_) {
       lane.block = block_first;
     }
@@ -888,16 +948,11 @@ class BlockingListSource final : public bp::SourceOp<Traits> {
 
   bp::PipelineSource<Traits> Source() override {
     return [this](const TaskContext&, bp::ThreadId lane_id) -> OpResult {
-      auto& lane = lanes_[lane_id];
-      if (lane.block) {
-        lane.block = false;
-        lane.resumer = std::make_shared<FlagResumer>();
-        return OpOutput::Blocked(lane.resumer);
+      auto out = Next(lanes_[lane_id]);
+      if (log_ != nullptr) {
+        log_->Add(Name() + "() -> " + Describe(out));
       }
-      if (lane.next < values_.size()) {
-        return OpOutput::SourcePipeHasMore(values_[lane.next++]);
-      }
-      return OpOutput::Finished();
+      return out;
     };
   }
   std::vector<TaskGroup> Frontend() override { return {}; }
@@ -918,8 +973,22 @@ class BlockingListSource final : public bp::SourceOp<Traits> {
     std::size_t next = 0;
     std::shared_ptr<bp::Resumer> resumer;
   };
+
+  OpOutput Next(Lane& lane) {
+    if (lane.block) {
+      lane.block = false;
+      lane.resumer = std::make_shared<FlagResumer>();
+      return OpOutput::Blocked(lane.resumer);
+    }
+    if (lane.next < values_.size()) {
+      return OpOutput::SourcePipeHasMore(values_[lane.next++]);
+    }
+    return OpOutput::Finished();
+  }
+
   std::vector<long> values_;
   std::vector<Lane> lanes_;
+  CallLog* log_;
 };
 
 /// Emits x, then (re-entered) x + 1000; its drain emits minus the number of inputs.
@@ -1045,6 +1114,327 @@ TEST_P(CoreTest, ChannelsSharingAPipeKeepItsContract) {
     std::sort(batches.begin(), batches.end());
     EXPECT_EQ(batches, (std::vector<long>{-3, 1, 2, 100, 1001, 1002, 1100})) << lane;
   }
+}
+
+// --- Shared pipes, one rule per case -----------------------------------------------
+//
+// Each case steps lanes by hand and checks every operator call each step makes, so it
+// reads as the sequence of calls the rule allows. In cases 1 to 3, channel B is listed
+// before channel A: a lane runs B first whenever B may run.
+
+/// A pipe that logs its calls. Given x, it holds output x + 1000 back the way `hold`
+/// says, and emits it when re-entered:
+/// - `kHasMore`: SOURCE_PIPE_HAS_MORE x first;
+/// - `kBlocked`: BLOCKED until `Wake()`;
+/// - `kYield`: PIPE_YIELD, then PIPE_YIELD_BACK when first re-entered;
+/// - `kNothing`: nothing held, PIPE_EVEN x at once.
+/// Its drain, if it has one, emits minus the number of inputs the lane got. Its
+/// implicit source, if it has values, emits them on every lane and logs as "S<name>".
+class LoggingPipe final : public bp::PipeOp<Traits> {
+ public:
+  enum class Hold { kNothing, kHasMore, kBlocked, kYield };
+
+  LoggingPipe(std::string name, std::size_t dop, CallLog& log, Hold hold,
+              bool has_drain = false, std::vector<long> implicit_values = {})
+      : bp::PipeOp<Traits>(std::move(name)),
+        log_(log),
+        hold_(hold),
+        has_drain_(has_drain),
+        implicit_values_(std::move(implicit_values)),
+        lanes_(dop) {}
+
+  bp::PipelinePipe<Traits> Pipe() override {
+    return [this](const TaskContext&, bp::ThreadId lane_id,
+                  std::optional<long> input) -> OpResult {
+      auto out = Next(lanes_[lane_id], input);
+      log_.Add(Name() + "(" + (input.has_value() ? std::to_string(*input) : "") +
+               ") -> " + Describe(out));
+      return out;
+    };
+  }
+
+  bp::PipelineDrain<Traits> Drain() override {
+    if (!has_drain_) {
+      return {};
+    }
+    return [this](const TaskContext&, bp::ThreadId lane_id) -> OpResult {
+      auto out = OpOutput::Finished(-lanes_[lane_id].inputs);
+      log_.Add(Name() + ".Drain() -> " + Describe(out));
+      return out;
+    };
+  }
+
+  std::unique_ptr<bp::SourceOp<Traits>> ImplicitSource() override {
+    if (implicit_values_.empty()) {
+      return nullptr;
+    }
+    return std::make_unique<BlockingListSource>(lanes_.size(), implicit_values_,
+                                                /*block_first=*/false, &log_,
+                                                "S" + Name());
+  }
+
+  /// Whatever the pipe blocked on is ready.
+  void Wake() {
+    for (auto& lane : lanes_) {
+      if (lane.resumer) {
+        lane.resumer->Resume();
+      }
+    }
+  }
+
+ private:
+  struct Lane {
+    std::optional<long> held;
+    bool yielded = false;
+    long inputs = 0;
+    std::shared_ptr<bp::Resumer> resumer;
+  };
+
+  OpOutput Next(Lane& lane, std::optional<long> input) {
+    if (!input.has_value()) {
+      if (std::exchange(lane.yielded, false)) {
+        return OpOutput::PipeYieldBack();
+      }
+      if (lane.held.has_value()) {
+        return OpOutput::PipeEven(*std::exchange(lane.held, std::nullopt));
+      }
+      return OpOutput::PipeSinkNeedsMore();
+    }
+    ++lane.inputs;
+    switch (hold_) {
+      case Hold::kNothing:
+        return OpOutput::PipeEven(*input);
+      case Hold::kHasMore:
+        lane.held = *input + 1000;
+        return OpOutput::SourcePipeHasMore(*input);
+      case Hold::kBlocked:
+        lane.held = *input + 1000;
+        lane.resumer = std::make_shared<FlagResumer>();
+        return OpOutput::Blocked(lane.resumer);
+      case Hold::kYield:
+        lane.held = *input + 1000;
+        lane.yielded = true;
+        return OpOutput::PipeYield();
+    }
+    return OpOutput::Cancelled();
+  }
+
+  CallLog& log_;
+  Hold hold_;
+  bool has_drain_;
+  std::vector<long> implicit_values_;
+  std::vector<Lane> lanes_;
+};
+
+/// Takes every batch, logging it as "Sink(<batch>)".
+class LoggingSink final : public bp::SinkOp<Traits> {
+ public:
+  explicit LoggingSink(CallLog& log) : bp::SinkOp<Traits>("Sink"), log_(log) {}
+
+  bp::PipelineSink<Traits> Sink() override {
+    return
+        [this](const TaskContext&, bp::ThreadId, std::optional<long> input) -> OpResult {
+          log_.Add("Sink(" + (input.has_value() ? std::to_string(*input) : "") + ")");
+          return OpOutput::PipeSinkNeedsMore();
+        };
+  }
+  std::vector<TaskGroup> Frontend() override { return {}; }
+  std::optional<TaskGroup> Backend() override { return std::nullopt; }
+  std::unique_ptr<bp::SourceOp<Traits>> ImplicitSource() override { return nullptr; }
+
+ private:
+  CallLog& log_;
+};
+
+/// Runs one step of `lane`: "continue", "blocked", "yield", "finished", "cancelled",
+/// or the error.
+std::string StepLane(const TaskGroup& group, bp::TaskId lane = 0) {
+  auto status_r = group.Task()(MakeContext(), lane);
+  if (!status_r.ok()) {
+    return "error: " + status_r.status().message();
+  }
+  return Kind(status_r.ValueOrDie());
+}
+
+// 1. The shared pipe returns SOURCE_PIPE_HAS_MORE for channel A. B does not feed it
+//    until A has taken that output, though B is ready and comes first.
+TEST_P(CoreTest, SharedPipeWithMoreOutputForAKeepsBOutUntilATakesIt) {
+  CallLog log;
+  BlockingListSource b(/*dop=*/1, {2}, /*block_first=*/true, &log, "B");
+  BlockingListSource a(/*dop=*/1, {1}, /*block_first=*/false, &log, "A");
+  LoggingPipe p("P", /*dop=*/1, log, LoggingPipe::Hold::kHasMore);
+  LoggingSink sink(log);
+  bp::Pipeline<Traits> pipeline("SharedPipe", {{&b, {&p}}, {&a, {&p}}}, &sink);
+  auto exec = bp::Compile(pipeline, /*dop=*/1);
+  auto group = MakeGroup(exec, GetParam());
+
+  // B waits for its source. A feeds P, which has more output for A.
+  EXPECT_EQ(StepLane(group), "continue");
+  EXPECT_EQ(log.Take(), (Calls{"B() -> BLOCKED", "A() -> SOURCE_PIPE_HAS_MORE 1",
+                               "P(1) -> SOURCE_PIPE_HAS_MORE 1", "Sink(1)"}));
+  // B's source is ready, but A takes its output first.
+  b.ResumeAll();
+  EXPECT_EQ(StepLane(group), "continue");
+  EXPECT_EQ(log.Take(), (Calls{"P() -> PIPE_EVEN 1001", "Sink(1001)"}));
+  // Only then does B feed P.
+  EXPECT_EQ(StepLane(group), "continue");
+  EXPECT_EQ(log.Take(), (Calls{"B() -> SOURCE_PIPE_HAS_MORE 2",
+                               "P(2) -> SOURCE_PIPE_HAS_MORE 2", "Sink(2)"}));
+  EXPECT_EQ(StepLane(group), "continue");
+  EXPECT_EQ(log.Take(), (Calls{"P() -> PIPE_EVEN 1002", "Sink(1002)"}));
+  EXPECT_EQ(StepLane(group), "finished");
+  EXPECT_EQ(log.Take(), (Calls{"B() -> FINISHED", "A() -> FINISHED"}));
+}
+
+// 2. The shared pipe returns BLOCKED for channel A. B does not feed it until A is woken
+//    and has taken the output: the lane waits for P, though B is ready.
+TEST_P(CoreTest, SharedPipeBlockedForAKeepsBOutUntilAIsWokenAndTakesItsOutput) {
+  CallLog log;
+  BlockingListSource b(/*dop=*/1, {2}, /*block_first=*/true, &log, "B");
+  BlockingListSource a(/*dop=*/1, {1}, /*block_first=*/false, &log, "A");
+  LoggingPipe p("P", /*dop=*/1, log, LoggingPipe::Hold::kBlocked);
+  LoggingSink sink(log);
+  bp::Pipeline<Traits> pipeline("SharedPipe", {{&b, {&p}}, {&a, {&p}}}, &sink);
+  auto exec = bp::Compile(pipeline, /*dop=*/1);
+  auto group = MakeGroup(exec, GetParam());
+
+  // B waits for its source. A feeds P, which blocks holding A's output.
+  EXPECT_EQ(StepLane(group), "blocked");
+  EXPECT_EQ(log.Take(), (Calls{"B() -> BLOCKED", "A() -> SOURCE_PIPE_HAS_MORE 1",
+                               "P(1) -> BLOCKED"}));
+  // B's source is ready, but P still holds A's output: the lane calls nothing.
+  b.ResumeAll();
+  EXPECT_EQ(StepLane(group), "blocked");
+  EXPECT_EQ(log.Take(), Calls{});
+  // P wakes. A takes its output first; only then does B feed P (which blocks again).
+  p.Wake();
+  EXPECT_EQ(StepLane(group), "continue");
+  EXPECT_EQ(log.Take(), (Calls{"P() -> PIPE_EVEN 1001", "Sink(1001)"}));
+  EXPECT_EQ(StepLane(group), "blocked");
+  EXPECT_EQ(log.Take(), (Calls{"B() -> SOURCE_PIPE_HAS_MORE 2", "P(2) -> BLOCKED"}));
+  p.Wake();
+  EXPECT_EQ(StepLane(group), "continue");
+  EXPECT_EQ(log.Take(), (Calls{"P() -> PIPE_EVEN 1002", "Sink(1002)"}));
+  EXPECT_EQ(StepLane(group), "finished");
+  EXPECT_EQ(log.Take(), (Calls{"B() -> FINISHED", "A() -> FINISHED"}));
+}
+
+// 3. The same holds through the PIPE_YIELD / PIPE_YIELD_BACK handshake: B does not
+//    feed the shared pipe until A has finished the handshake and taken the output.
+TEST_P(CoreTest, SharedPipeYieldingForAKeepsBOutUntilATakesItsOutput) {
+  CallLog log;
+  BlockingListSource b(/*dop=*/1, {2}, /*block_first=*/true, &log, "B");
+  BlockingListSource a(/*dop=*/1, {1}, /*block_first=*/false, &log, "A");
+  LoggingPipe p("P", /*dop=*/1, log, LoggingPipe::Hold::kYield);
+  LoggingSink sink(log);
+  bp::Pipeline<Traits> pipeline("SharedPipe", {{&b, {&p}}, {&a, {&p}}}, &sink);
+  auto exec = bp::Compile(pipeline, /*dop=*/1);
+  auto group = MakeGroup(exec, GetParam());
+
+  // B waits for its source. A feeds P, which yields.
+  EXPECT_EQ(StepLane(group), "yield");
+  EXPECT_EQ(log.Take(), (Calls{"B() -> BLOCKED", "A() -> SOURCE_PIPE_HAS_MORE 1",
+                               "P(1) -> PIPE_YIELD"}));
+  // B's source is ready. A, which yielded, goes first and yields back...
+  b.ResumeAll();
+  EXPECT_EQ(StepLane(group), "continue");
+  EXPECT_EQ(log.Take(), (Calls{"P() -> PIPE_YIELD_BACK"}));
+  // ... and still has output in P: A takes it before B feeds P.
+  EXPECT_EQ(StepLane(group), "continue");
+  EXPECT_EQ(log.Take(), (Calls{"P() -> PIPE_EVEN 1001", "Sink(1001)"}));
+  EXPECT_EQ(StepLane(group), "yield");
+  EXPECT_EQ(log.Take(), (Calls{"B() -> SOURCE_PIPE_HAS_MORE 2", "P(2) -> PIPE_YIELD"}));
+  EXPECT_EQ(StepLane(group), "continue");
+  EXPECT_EQ(log.Take(), (Calls{"P() -> PIPE_YIELD_BACK"}));
+  EXPECT_EQ(StepLane(group), "continue");
+  EXPECT_EQ(log.Take(), (Calls{"P() -> PIPE_EVEN 1002", "Sink(1002)"}));
+  EXPECT_EQ(StepLane(group), "finished");
+  EXPECT_EQ(log.Take(), (Calls{"B() -> FINISHED", "A() -> FINISHED"}));
+}
+
+// 4. A shared pipe with a drain is drained once per lane, by the last channel to end:
+//    the others stop at the pipe, and only that one carries on downstream (to Q, which
+//    channels sharing P share too).
+TEST_P(CoreTest, SharedPipeIsDrainedOncePerLaneByTheLastChannelToEnd) {
+  constexpr std::size_t kDop = 2;
+  CallLog log;
+  BlockingListSource a(kDop, {1}, /*block_first=*/false, &log, "A");
+  BlockingListSource b(kDop, {2}, /*block_first=*/false, &log, "B");
+  LoggingPipe p("P", kDop, log, LoggingPipe::Hold::kNothing, /*has_drain=*/true);
+  LoggingPipe q("Q", kDop, log, LoggingPipe::Hold::kNothing, /*has_drain=*/true);
+  LoggingSink sink(log);
+  bp::Pipeline<Traits> pipeline("SharedPipe", {{&a, {&p, &q}}, {&b, {&p, &q}}}, &sink);
+  auto exec = bp::Compile(pipeline, kDop);
+  auto group = MakeGroup(exec, GetParam());
+
+  // Every lane does the same, on its own: lane 1 drains P although lane 0 has.
+  for (bp::TaskId lane = 0; lane < kDop; ++lane) {
+    SCOPED_TRACE("lane " + std::to_string(lane));
+    EXPECT_EQ(StepLane(group, lane), "continue");
+    EXPECT_EQ(log.Take(), (Calls{"A() -> SOURCE_PIPE_HAS_MORE 1", "P(1) -> PIPE_EVEN 1",
+                                 "Q(1) -> PIPE_EVEN 1", "Sink(1)"}));
+    // A ends first and stops at P: B may still feed it.
+    EXPECT_EQ(StepLane(group, lane), "continue");
+    EXPECT_EQ(log.Take(),
+              (Calls{"A() -> FINISHED", "B() -> SOURCE_PIPE_HAS_MORE 2",
+                     "P(2) -> PIPE_EVEN 2", "Q(2) -> PIPE_EVEN 2", "Sink(2)"}));
+    // B ends last: it drains P, after both of P's inputs, and carries on to Q...
+    EXPECT_EQ(StepLane(group, lane), "continue");
+    EXPECT_EQ(log.Take(), (Calls{"B() -> FINISHED", "P.Drain() -> FINISHED -2",
+                                 "Q(-2) -> PIPE_EVEN -2", "Sink(-2)"}));
+    // ... which it drains too, also once.
+    EXPECT_EQ(StepLane(group, lane), "continue");
+    EXPECT_EQ(log.Take(), (Calls{"Q.Drain() -> FINISHED -3", "Sink(-3)"}));
+    EXPECT_EQ(StepLane(group, lane), "finished");
+    EXPECT_EQ(log.Take(), Calls{});
+  }
+}
+
+// 5. A shared pipe S is followed by J, whose implicit source SJ roots the next stage,
+//    and T. SJ's stage comes after every channel feeding J; T runs in both stages and is
+//    drained only in the last one, after all of its input.
+TEST_P(CoreTest, PipeAfterASharedPipeThatSpansStagesIsDrainedOnlyInTheLastOne) {
+  CallLog log;
+  BlockingListSource a(/*dop=*/1, {1}, /*block_first=*/false, &log, "A");
+  BlockingListSource b(/*dop=*/1, {2}, /*block_first=*/false, &log, "B");
+  LoggingPipe s("S", /*dop=*/1, log, LoggingPipe::Hold::kNothing, /*has_drain=*/true);
+  LoggingPipe j("J", /*dop=*/1, log, LoggingPipe::Hold::kNothing, /*has_drain=*/false,
+                /*implicit_values=*/{100});
+  LoggingPipe t("T", /*dop=*/1, log, LoggingPipe::Hold::kNothing, /*has_drain=*/true);
+  LoggingSink sink(log);
+  bp::Pipeline<Traits> pipeline("SharedPipe", {{&a, {&s, &j, &t}}, {&b, {&s, &j, &t}}},
+                                &sink);
+  auto exec = bp::Compile(pipeline, /*dop=*/1);
+  ASSERT_EQ(StageSources(exec),
+            (std::vector<std::vector<std::string>>{{"A", "B"}, {"SJ"}}));
+
+  // Stage 0: S is drained once both channels have ended; T is not drained.
+  auto stage0 = MakeGroup(exec, GetParam(), /*stage_id=*/0);
+  EXPECT_EQ(StepLane(stage0), "continue");
+  EXPECT_EQ(log.Take(), (Calls{"A() -> SOURCE_PIPE_HAS_MORE 1", "S(1) -> PIPE_EVEN 1",
+                               "J(1) -> PIPE_EVEN 1", "T(1) -> PIPE_EVEN 1", "Sink(1)"}));
+  EXPECT_EQ(StepLane(stage0), "continue");
+  EXPECT_EQ(log.Take(), (Calls{"A() -> FINISHED", "B() -> SOURCE_PIPE_HAS_MORE 2",
+                               "S(2) -> PIPE_EVEN 2", "J(2) -> PIPE_EVEN 2",
+                               "T(2) -> PIPE_EVEN 2", "Sink(2)"}));
+  EXPECT_EQ(StepLane(stage0), "continue");
+  EXPECT_EQ(log.Take(),
+            (Calls{"B() -> FINISHED", "S.Drain() -> FINISHED -2", "J(-2) -> PIPE_EVEN -2",
+                   "T(-2) -> PIPE_EVEN -2", "Sink(-2)"}));
+  // T gets more input in stage 1, so stage 0 ends without draining it.
+  EXPECT_EQ(StepLane(stage0), "finished");
+  EXPECT_EQ(log.Take(), Calls{});
+
+  // Stage 1: SJ feeds T, which is drained at the end, after all four of its inputs.
+  auto stage1 = MakeGroup(exec, GetParam(), /*stage_id=*/1);
+  EXPECT_EQ(StepLane(stage1), "continue");
+  EXPECT_EQ(log.Take(), (Calls{"SJ() -> SOURCE_PIPE_HAS_MORE 100",
+                               "T(100) -> PIPE_EVEN 100", "Sink(100)"}));
+  EXPECT_EQ(StepLane(stage1), "continue");
+  EXPECT_EQ(log.Take(),
+            (Calls{"SJ() -> FINISHED", "T.Drain() -> FINISHED -4", "Sink(-4)"}));
+  EXPECT_EQ(StepLane(stage1), "finished");
+  EXPECT_EQ(log.Take(), Calls{});
 }
 
 // A pipe after a pipe with an implicit source runs in two pipelinexes: it gets input

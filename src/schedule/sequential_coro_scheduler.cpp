@@ -154,7 +154,7 @@ class SequentialCoroHandle {
 
   void Cancel() { cancellation_.Cancel(); }
 
-  void OnFirstFailure(std::function<void()> hook) {
+  void OnFirstFailure(std::function<void(std::uint64_t)> hook) {
     cancellation_.OnFirstFailure(std::move(hook));
   }
 
@@ -361,7 +361,7 @@ void detail::SequentialCoroEngine::FinalizeGroup(detail::SequentialCoroHandle* o
 
   Result<TaskStatus> final = FinishTaskGroup(
       owner->state_.results, owner->cont_, owner->task_ctx_, owner->state_.task_statuses,
-      owner->state_.statuses.get(), owner->cancellation_.FirstFailure());
+      owner->state_.statuses.get(), owner->cancellation_);
 
   {
     std::unique_lock<std::mutex> lock(mutex_);
@@ -466,8 +466,8 @@ void SequentialCoroScheduler::CancelTaskGroup(const TaskGroupHandle& handle) con
   }
 }
 
-void SequentialCoroScheduler::OnFirstFailure(const TaskGroupHandle& handle,
-                                             std::function<void()> hook) const {
+void SequentialCoroScheduler::OnFirstFailure(
+    const TaskGroupHandle& handle, std::function<void(std::uint64_t)> hook) const {
   if (handle.handle != nullptr) {
     handle.handle->OnFirstFailure(std::move(hook));
   }

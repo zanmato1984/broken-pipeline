@@ -43,6 +43,7 @@ add_library(broken_pipeline_schedule
   parallel_coro_scheduler.cpp
   sequential_coro_scheduler.cpp
   single_thread_awaiter.cpp
+  task_group_runtime.cpp
 )
 add_library(broken_pipeline::schedule ALIAS broken_pipeline_schedule)
 

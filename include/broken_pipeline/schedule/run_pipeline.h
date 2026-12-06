@@ -18,8 +18,10 @@
 ///
 /// @brief Runs every task group of a compiled pipeline on a `bp::schedule` scheduler.
 
+#include "detail/task_group_runtime.h"
 #include "traits.h"
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -39,8 +41,11 @@ template <typename Scheduler>
 class PipelineRun;
 }  // namespace detail
 
-/// @brief Stops a `RunPipeline` from another thread (a query abort, a satisfied
-/// `LIMIT`).
+/// @brief Stops a `RunPipeline` from another thread, such as for a query abort.
+///
+/// It ends the run `TaskStatus::Cancelled()`. To stop early because the result is
+/// complete (a `LIMIT`), use the early-termination convention in docs/design.md
+/// instead, which ends the run `Finished()`.
 ///
 /// Copies share one token, and any number of runs may use it at once (for example the
 /// pipelines on both sides of a join, each run on its own thread): cancelling it stops
@@ -123,12 +128,22 @@ auto CallHook(Fn&& fn) -> Result<decltype(fn())> {
   }
 }
 
-/// @brief Whether `Scheduler` reports task failures as they happen
+/// @brief Whether `Scheduler` reports task failures as they happen, numbered in time
 /// (`OnFirstFailure`), as every scheduler of `bp::schedule` does.
 template <typename Scheduler>
-concept ReportsFirstFailure = requires(
-    const Scheduler& scheduler, const typename Scheduler::TaskGroupHandle& handle,
-    std::function<void()> hook) { scheduler.OnFirstFailure(handle, std::move(hook)); };
+concept ReportsFirstFailure = requires(const Scheduler& scheduler,
+                                       const typename Scheduler::TaskGroupHandle& handle,
+                                       std::function<void(std::uint64_t)> hook) {
+  scheduler.OnFirstFailure(handle, std::move(hook));
+};
+
+/// @brief Whether `Scheduler` can tell that the calling thread is one of its workers
+/// (`IsWorkerThread`), where waiting for one of its groups could deadlock, as
+/// `AsyncDualPoolScheduler` does.
+template <typename Scheduler>
+concept KnowsItsWorkerThreads = requires(const Scheduler& scheduler) {
+  { scheduler.IsWorkerThread() } -> std::convertible_to<bool>;
+};
 
 /// @brief One run of `RunPipeline`: its backends, and what stops it.
 ///
@@ -142,6 +157,12 @@ concept ReportsFirstFailure = requires(
 /// group that fails because of an earlier failure (the run cancelled it, or it lost
 /// the data a failed group was to deliver) is not reported in its place, even when it
 /// ends first.
+///
+/// "First" is by `NextFailureSequence()`: a task failure carries the number its group
+/// took as it failed, and a group seen to end other than `Finished` takes one then. So
+/// a failure is ordered by when it happened even when its hook is registered later
+/// (a task may fail before `ScheduleTaskGroup` returns): a failure with a smaller
+/// number replaces the one recorded so far.
 template <typename Scheduler>
 class PipelineRun {
  public:
@@ -186,7 +207,7 @@ class PipelineRun {
         std::lock_guard<std::mutex> lock(mutex_);
         watched->result = std::move(result);
         if (!finished) {
-          FailedLocked(watched->id, /*backend=*/true);
+          EndedLocked(watched->id, /*backend=*/true);
         }
       });
     } catch (const std::exception& e) {
@@ -241,22 +262,36 @@ class PipelineRun {
     std::optional<Result> result;
   };
 
+  /// A failed group, and the number of `NextFailureSequence()` its failure took.
+  struct Failure {
+    GroupId id;
+    std::uint64_t sequence;
+  };
+
   /// Records that group `id` failed, once a task of it fails (if the scheduler says).
   void WatchFailure(const typename Scheduler::TaskGroupHandle& handle, GroupId id,
                     bool backend) {
     if constexpr (ReportsFirstFailure<Scheduler>) {
-      scheduler_.OnFirstFailure(handle, [this, id, backend] {
+      scheduler_.OnFirstFailure(handle, [this, id, backend](std::uint64_t sequence) {
         std::lock_guard<std::mutex> lock(mutex_);
-        FailedLocked(id, backend);
+        FailedLocked(id, backend, sequence);
       });
     }
   }
 
-  /// Group `id` failed or ended other than `Finished`: it is the run's first failure
-  /// unless one happened before, and a backend cancels the group the run waits for.
-  void FailedLocked(GroupId id, bool backend) {
-    if (!first_failure_.has_value()) {
-      first_failure_ = id;
+  /// Group `id` ended other than `Finished`, as the caller (holding `mutex_`) just saw.
+  void EndedLocked(GroupId id, bool backend) {
+    // Taken under `mutex_`: without `OnFirstFailure`, groups are ordered by when the
+    // run saw them end.
+    FailedLocked(id, backend, NextFailureSequence());
+  }
+
+  /// Group `id` failed (`sequence` says when) or ended other than `Finished`: it is
+  /// the run's first failure unless one with a smaller number was recorded, and a
+  /// backend cancels the group the run waits for.
+  void FailedLocked(GroupId id, bool backend, std::uint64_t sequence) {
+    if (!first_failure_.has_value() || sequence < first_failure_->sequence) {
+      first_failure_ = Failure{id, sequence};
     }
     if (backend && current_) {
       current_();
@@ -292,19 +327,24 @@ class PipelineRun {
   }
 
   /// What `RunPipeline` returns if the run stops after group `id` ended with `result`.
+  ///
+  /// Group `id` has ended, so its failure, if any, is recorded: hooks run on the
+  /// failing task's thread, or at once when registered after the failure. The groups
+  /// waited for before it finished. So the first failure is group `id`'s or that of a
+  /// backend not yet waited for, which (if a task of it failed) ends soon.
   std::optional<Result> Check(GroupId id, Result result) {
     bool failed = false;
     Backend* failed_first = nullptr;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (!(result.ok() && result->IsFinished())) {
-        FailedLocked(id, /*backend=*/false);
+        EndedLocked(id, /*backend=*/false);
       }
       failed = first_failure_.has_value();
-      if (failed && *first_failure_ != id) {
+      if (failed && first_failure_->id != id) {
         // Only backends run alongside the group the run waits for.
         for (auto& backend : backends_) {
-          if (backend->id == *first_failure_) {
+          if (backend->id == first_failure_->id) {
             failed_first = backend.get();
           }
         }
@@ -330,8 +370,9 @@ class PipelineRun {
   GroupId next_group_ = 0;
 
   std::mutex mutex_;
-  /// The first group to fail (a task of it failed) or end other than `Finished`.
-  std::optional<GroupId> first_failure_;
+  /// The group that failed (a task of it failed) or ended other than `Finished` first,
+  /// by number: it may be replaced by one whose hook ran later but that failed before.
+  std::optional<Failure> first_failure_;
   /// Cancels the group being waited for, if any.
   std::function<void()> current_;
   /// Started and not yet waited for, in start order.
@@ -373,15 +414,29 @@ class PipelineRun {
 ///
 /// Each backend is waited for by a thread `RunPipeline` starts for it.
 ///
+/// Called on a worker thread of `scheduler` (by a task of an `AsyncDualPoolScheduler`
+/// that runs a pipeline on the same scheduler, see its `IsWorkerThread`), the run would
+/// hold a worker that its groups may need, and could deadlock. It then starts nothing
+/// and returns `Status::Invalid`.
+///
 /// `Scheduler` is any scheduler of `bp::schedule` (or one with the same
 /// `ScheduleTaskGroup`, `WaitTaskGroup` and `CancelTaskGroup` members, and optionally
-/// `OnFirstFailure`, waiting and cancelling being safe from different threads). A host
-/// that needs another policy (overlapping pipelinexes, its own error handling) can follow
-/// the same order with those members.
+/// `OnFirstFailure` and `IsWorkerThread`, waiting and cancelling being safe from
+/// different threads; an `OnFirstFailure` passes its hooks a number of
+/// `detail::NextFailureSequence()` taken as the failure happened). A host that needs
+/// another policy (overlapping pipelinexes, its own error handling) can follow the same
+/// order with those members.
 template <typename Scheduler>
 Result<TaskStatus> RunPipeline(Scheduler& scheduler, const PipelineExec& exec,
                                const TaskContext& task_ctx,
                                const CancellationToken& cancel = CancellationToken()) {
+  if constexpr (detail::KnowsItsWorkerThreads<Scheduler>) {
+    if (scheduler.IsWorkerThread()) {
+      return Status::Invalid(
+          "RunPipeline: called on a worker thread of the scheduler, where waiting for "
+          "the pipeline's task groups could deadlock; nothing was started");
+    }
+  }
   if (cancel.IsCancelled()) {
     return TaskStatus::Cancelled();
   }

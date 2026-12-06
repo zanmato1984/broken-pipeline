@@ -22,6 +22,19 @@ jobs:
       - uses: actions/checkout@v4
       - run: pipx run --spec clang-format==17.0.6 clang-format --dry-run --Werror $(git ls-files '*.h' '*.cpp')
 
+  # The core's API reference must build without Doxygen warnings.
+  docs:
+    name: doxygen
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Doxygen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends doxygen
+      - name: Build the API reference
+        run: (cat docs/Doxyfile; echo 'WARN_AS_ERROR = FAIL_ON_WARNINGS') | doxygen -
+
   # Header-only core: needs only a C++20 compiler and GoogleTest.
   core:
     name: core (${{ matrix.name }})

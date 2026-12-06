@@ -231,7 +231,7 @@ Result<TaskStatus> RunGroup(GroupRun& run, const std::optional<Continuation>& co
   }  // joins the workers
 
   return detail::FinishTaskGroup(run.results, cont, run.task_ctx, run.task_statuses,
-                                 statuses, run.cancellation->FirstFailure());
+                                 statuses, *run.cancellation);
 }
 
 }  // namespace
@@ -273,8 +273,8 @@ ParallelCoroScheduler::TaskGroupHandle ParallelCoroScheduler::ScheduleTaskGroup(
         return RunGroup(run, cont, statuses.get());
       });
 
-  return TaskGroupHandle{std::move(fut), std::move(statuses_shared), cancellation,
-                         detail::CancelOnDrop(cancellation)};
+  return TaskGroupHandle(std::move(fut), std::move(statuses_shared),
+                         std::move(cancellation));
 }
 
 Result<TaskStatus> ParallelCoroScheduler::WaitTaskGroup(TaskGroupHandle& handle) const {
@@ -291,8 +291,8 @@ void ParallelCoroScheduler::CancelTaskGroup(const TaskGroupHandle& handle) const
   }
 }
 
-void ParallelCoroScheduler::OnFirstFailure(const TaskGroupHandle& handle,
-                                           std::function<void()> hook) const {
+void ParallelCoroScheduler::OnFirstFailure(
+    const TaskGroupHandle& handle, std::function<void(std::uint64_t)> hook) const {
   if (handle.cancellation != nullptr) {
     handle.cancellation->OnFirstFailure(std::move(hook));
   }

@@ -1,0 +1,31 @@
+# API reference for the Broken Pipeline core headers.
+# Run from the repository root: doxygen docs/Doxyfile (output in build-docs/html).
+
+PROJECT_NAME           = "Broken Pipeline"
+PROJECT_BRIEF          = "A protocol for batch-at-a-time pipelines driven without blocking threads"
+OUTPUT_DIRECTORY       = build-docs
+INPUT                  = include/broken_pipeline
+FILE_PATTERNS          = *.h
+RECURSIVE              = YES
+EXCLUDE                = include/broken_pipeline/schedule
+STRIP_FROM_PATH        = .
+STRIP_FROM_INC_PATH    = include
+FULL_PATH_NAMES        = YES
+EXTRACT_ALL            = YES
+EXTRACT_PRIVATE        = NO
+EXTRACT_STATIC         = YES
+HIDE_UNDOC_RELATIONS   = YES
+EXCLUDE_SYMBOLS        = detail detail::*
+JAVADOC_AUTOBRIEF      = YES
+MARKDOWN_SUPPORT       = YES
+BUILTIN_STL_SUPPORT    = YES
+ENABLE_PREPROCESSING   = YES
+GENERATE_HTML          = YES
+GENERATE_LATEX         = NO
+GENERATE_TREEVIEW      = YES
+HAVE_DOT               = NO
+QUIET                  = YES
+WARNINGS               = YES
+WARN_IF_UNDOCUMENTED   = NO
+WARN_IF_DOC_ERROR      = YES
+WARN_NO_PARAMDOC       = NO

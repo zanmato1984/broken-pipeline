@@ -23,6 +23,11 @@ add_broken_pipeline_test(
 )
 
 add_broken_pipeline_test(
+  broken-pipeline-schedule-early-termination-test
+  "${CMAKE_CURRENT_SOURCE_DIR}/early_termination_test.cpp"
+)
+
+add_broken_pipeline_test(
   broken-pipeline-schedule-future-awaiter-test
   "${CMAKE_CURRENT_SOURCE_DIR}/future_awaiter_test.cpp"
 )

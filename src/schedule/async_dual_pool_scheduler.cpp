@@ -32,6 +32,24 @@ namespace {
 /// long a task holds a worker before others get a turn.
 constexpr int kInlineContinueBudget = 16;
 
+/// The executor on which the calling thread runs a step or a continuation of an
+/// `AsyncDualPoolScheduler` group at the moment, if any.
+thread_local const folly::Executor* running_on = nullptr;
+
+/// Marks the calling thread as running group work on `executor` while in scope.
+class RunningOn {
+ public:
+  explicit RunningOn(const folly::Executor* executor)
+      : previous_(std::exchange(running_on, executor)) {}
+  ~RunningOn() { running_on = previous_; }
+
+  RunningOn(const RunningOn&) = delete;
+  RunningOn& operator=(const RunningOn&) = delete;
+
+ private:
+  const folly::Executor* previous_;
+};
+
 }  // namespace
 
 struct AsyncDualPoolScheduler::TaskState {
@@ -68,8 +86,10 @@ struct AsyncDualPoolScheduler::TaskState {
     }
   }
 
-  /// Runs up to `budget` steps in place, while each returns `Continue`.
-  void Steps(int budget) {
+  /// Runs up to `budget` steps in place, on a worker of `executor`, while each returns
+  /// `Continue`.
+  void Steps(int budget, const folly::Executor* executor) {
+    RunningOn running(executor);
     for (int step = 0; step < budget; ++step) {
       Step();
       if (!result.ok() || !result->IsContinue()) {
@@ -165,7 +185,7 @@ AsyncDualPoolScheduler::TaskFuture AsyncDualPoolScheduler::MakeTaskFuture(
                                     : cpu_executor;
     const int budget = yielded ? 1 : kInlineContinueBudget;
     return folly::via(executor).thenValue(
-        [state, budget](auto&&) { state->Steps(budget); });
+        [state, budget, executor](auto&&) { state->Steps(budget, executor); });
   };
 
   return folly::via(cpu_executor_).thenValue([pred, thunk, state](auto&&) {
@@ -201,10 +221,12 @@ AsyncDualPoolScheduler::TaskGroupHandle AsyncDualPoolScheduler::ScheduleTaskGrou
   auto group_future =
       folly::collectAll(std::move(task_futures))
           .via(cpu_executor_)
-          .thenValue([cont = group.Continuation(), task_ctx, statuses = statuses_shared,
+          .thenValue([cpu_executor = cpu_executor_, cont = group.Continuation(), task_ctx,
+                      statuses = statuses_shared,
                       task_statuses = std::move(task_statuses),
                       cancellation](std::vector<folly::Try<Result<TaskStatus>>>&& tries)
                          -> Result<TaskStatus> {
+            RunningOn running(cpu_executor);  // the continuation may run here
             std::vector<Result<TaskStatus>> results;
             results.reserve(tries.size());
             for (auto& t : tries) {
@@ -216,7 +238,7 @@ AsyncDualPoolScheduler::TaskGroupHandle AsyncDualPoolScheduler::ScheduleTaskGrou
               }
             }
             return detail::FinishTaskGroup(results, cont, task_ctx, task_statuses,
-                                           statuses.get(), cancellation->FirstFailure());
+                                           statuses.get(), *cancellation);
           })
           .semi();
 
@@ -224,7 +246,26 @@ AsyncDualPoolScheduler::TaskGroupHandle AsyncDualPoolScheduler::ScheduleTaskGrou
                          cancellation, detail::CancelOnDrop(cancellation)};
 }
 
+bool AsyncDualPoolScheduler::IsWorkerThread() const {
+  return running_on != nullptr &&
+         (running_on == cpu_executor_ || running_on == io_executor_);
+}
+
+namespace {
+
+Status WaitFromWorkerThread() {
+  return Status::Invalid(
+      "AsyncDualPoolScheduler: refused to wait for a task group on a worker thread of "
+      "the scheduler (in one of its tasks): the group may need that worker, so the "
+      "wait could deadlock");
+}
+
+}  // namespace
+
 Result<TaskStatus> AsyncDualPoolScheduler::WaitTaskGroup(TaskGroupHandle& handle) const {
+  if (IsWorkerThread()) {
+    return WaitFromWorkerThread();
+  }
   if (!handle.future.valid()) {
     return Status::Invalid(
         "AsyncDualPoolScheduler: the task group was waited for already");
@@ -242,8 +283,8 @@ void AsyncDualPoolScheduler::CancelTaskGroup(const TaskGroupHandle& handle) cons
   }
 }
 
-void AsyncDualPoolScheduler::OnFirstFailure(const TaskGroupHandle& handle,
-                                            std::function<void()> hook) const {
+void AsyncDualPoolScheduler::OnFirstFailure(
+    const TaskGroupHandle& handle, std::function<void(std::uint64_t)> hook) const {
   if (handle.cancellation != nullptr) {
     handle.cancellation->OnFirstFailure(std::move(hook));
   }
@@ -251,6 +292,9 @@ void AsyncDualPoolScheduler::OnFirstFailure(const TaskGroupHandle& handle,
 
 Result<TaskStatus> AsyncDualPoolScheduler::ScheduleAndWait(
     const TaskGroup& group, const void* context, std::vector<TaskStatus>* statuses) {
+  if (IsWorkerThread()) {
+    return WaitFromWorkerThread();  // before the group starts
+  }
   auto task_ctx = MakeTaskContext(context);
   auto handle = ScheduleTaskGroup(group, std::move(task_ctx), statuses);
   return WaitTaskGroup(handle);

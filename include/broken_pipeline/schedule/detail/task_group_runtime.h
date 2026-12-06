@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -32,6 +33,12 @@
 #include <vector>
 
 namespace bp::schedule::detail {
+
+/// @brief Takes the next number of a process-wide sequence that orders task failures
+/// in time: of two numbers, the smaller was taken first. `GroupCancellation::Fail`
+/// takes one as a group records its first failure; `RunPipeline` takes one as it sees a
+/// group end other than `Finished`. Thread-safe.
+std::uint64_t NextFailureSequence() noexcept;
 
 /// @brief Cancellation shared by the task instances of one scheduled task group.
 ///
@@ -70,36 +77,55 @@ class GroupCancellation {
 
   /// @brief Records that task `task_id` failed, then cancels the group. The first task
   /// to fail is the one whose error the group reports (see `FinishTaskGroup`); its
-  /// failure runs the hooks of `OnFirstFailure()` first.
+  /// failure takes a number of `NextFailureSequence()` and runs the hooks of
+  /// `OnFirstFailure()` with it first.
+  ///
+  /// It is called on a scheduler's thread, after the task's error was recorded (in a
+  /// coroutine scheduler, from a `noexcept` `unhandled_exception()`): there is nobody
+  /// to report a hook's exception to, and letting it escape would skip the rest of the
+  /// hooks and `Cancel()`, leaving siblings blocked on an awaiter forever. So an
+  /// exception a hook throws here is dropped, and every hook and `Cancel()` still run.
   void Fail(TaskId task_id) {
     TaskId none = kNoTask;
     if (first_failure_.compare_exchange_strong(none, task_id,
                                                std::memory_order_acq_rel)) {
-      std::vector<std::function<void()>> hooks;
+      const auto sequence = NextFailureSequence();
+      std::vector<std::function<void(std::uint64_t)>> hooks;
       {
         std::lock_guard<std::mutex> lock(mutex_);
         failed_ = true;
+        failure_sequence_ = sequence;
         hooks.swap(failure_hooks_);
       }
       for (auto& hook : hooks) {
-        hook();
+        try {
+          hook(sequence);
+        } catch (...) {
+          // Dropped, see above: the group reports the task's error.
+        }
       }
     }
     Cancel();
   }
 
-  /// @brief Runs `hook` once, when a task of the group first fails: on the thread that
-  /// records the failure, before the group is cancelled, or at once on this thread if
-  /// a task failed already. Never runs if no task fails.
-  void OnFirstFailure(std::function<void()> hook) {
+  /// @brief Runs `hook(sequence)` once, when a task of the group first fails: on the
+  /// thread that records the failure, before the group is cancelled, or at once on this
+  /// thread if a task failed already. Either way `sequence` is the number the failure
+  /// took when it was recorded, so a hook registered late still orders it by when it
+  /// happened. Never runs if no task fails. An exception `hook` throws on the failing
+  /// task's thread is dropped (see `Fail`); one it throws when run at once propagates
+  /// to the caller.
+  void OnFirstFailure(std::function<void(std::uint64_t)> hook) {
+    std::uint64_t sequence = 0;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (!failed_) {
         failure_hooks_.push_back(std::move(hook));
         return;
       }
+      sequence = failure_sequence_;
     }
-    hook();
+    hook(sequence);
   }
 
   /// @brief The task that failed first, if any.
@@ -134,7 +160,9 @@ class GroupCancellation {
   std::vector<std::function<void()>> interrupts_;
   /// Set, under `mutex_`, once the first failure's hooks were taken.
   bool failed_ = false;
-  std::vector<std::function<void()>> failure_hooks_;
+  /// The first failure's number of `NextFailureSequence()`, once `failed_`.
+  std::uint64_t failure_sequence_ = 0;
+  std::vector<std::function<void(std::uint64_t)>> failure_hooks_;
 };
 
 /// @brief Runs one step of `task`, reporting a thrown exception as an error.
@@ -164,16 +192,20 @@ inline Result<TaskStatus> InvokeContinuation(const Continuation& cont,
 
 /// @brief Computes the result of a task group once every task instance is done.
 ///
-/// The result is the error of the first task to fail (`first_failure`: steps that were
-/// already running when the group was cancelled may fail too, often because of that
-/// first failure), else the first error in task-id order, else `Cancelled()` if any task
-/// instance was cancelled, else the continuation's result (`Finished()` without one).
-/// Per-task status logs are appended to `statuses` (if non-null) in task-id order.
+/// The result is the error of the first task to fail (`cancellation.FirstFailure()`:
+/// steps that were already running when the group was cancelled may fail too, often
+/// because of that first failure), else the first error in task-id order, else
+/// `Cancelled()` if any task instance was cancelled. Else, if the group has a
+/// continuation, `Cancelled()` if the group was cancelled (the continuation is then not
+/// run, like any step after the cancel), else the continuation's result. Else
+/// `Finished()`: every task instance finished, if need be in the step it was running
+/// when the group was cancelled. Per-task status logs are appended to `statuses` (if
+/// non-null) in task-id order.
 inline Result<TaskStatus> FinishTaskGroup(
     const std::vector<Result<TaskStatus>>& results,
     const std::optional<Continuation>& cont, const TaskContext& task_ctx,
     const std::vector<std::shared_ptr<std::vector<TaskStatus>>>& task_statuses,
-    std::vector<TaskStatus>* statuses, std::optional<TaskId> first_failure) {
+    std::vector<TaskStatus>* statuses, const GroupCancellation& cancellation) {
   if (statuses != nullptr) {
     for (const auto& per_task : task_statuses) {
       if (per_task != nullptr) {
@@ -182,6 +214,7 @@ inline Result<TaskStatus> FinishTaskGroup(
     }
   }
 
+  const auto first_failure = cancellation.FirstFailure();
   if (first_failure.has_value() && *first_failure < results.size() &&
       !results[*first_failure].ok()) {
     return results[*first_failure].status();
@@ -197,6 +230,9 @@ inline Result<TaskStatus> FinishTaskGroup(
     return TaskStatus::Cancelled();
   }
   if (cont.has_value()) {
+    if (cancellation.IsCancelled()) {
+      return TaskStatus::Cancelled();
+    }
     return InvokeContinuation(*cont, task_ctx);
   }
   return TaskStatus::Finished();

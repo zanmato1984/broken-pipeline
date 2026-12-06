@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -36,6 +37,12 @@ namespace bp::schedule::detail {
 /// callbacks of a resumer that stays pending while its task blocks again and again:
 /// `PipeExec` hands every still-pending resumer of a lane to each new awaiter, so
 /// without this a resumer would keep one callback per block until it fires.
+///
+/// The awaiters' callbacks (those with an owner) run first, then the others: the
+/// awaiters wake parked tasks, which the schedulers rely on, so their wake-ups neither
+/// wait for other code, which may be slow, nor depend on it not throwing. Every
+/// callback is called even if an earlier one throws; then the first exception is
+/// rethrown, on the thread that resumed.
 class ResumeCallbacks {
  public:
   using Callback = std::function<void()>;
@@ -64,25 +71,37 @@ class ResumeCallbacks {
     return true;
   }
 
-  /// @brief Marks the callbacks as run and moves those still wanted into `callbacks`
-  /// for the caller to run. Returns false if they had run already.
-  bool Fire(std::vector<Callback>* callbacks) {
+  /// @brief Marks the callbacks as run and runs those still wanted, once: the
+  /// awaiters' first, then the others, each in the order registered. Every callback is
+  /// called even if an earlier one throws; then the first exception is rethrown.
+  void Fire() {
     std::vector<Entry> entries;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (Fired()) {
-        return false;
+        return;
       }
       fired_.store(true, std::memory_order_release);
       entries.swap(entries_);
     }
-    callbacks->reserve(entries.size());
-    for (auto& entry : entries) {
-      if (entry.cb && !(entry.owned && entry.owner.expired())) {
-        callbacks->push_back(std::move(entry.cb));
+    std::exception_ptr first_exception;
+    for (const bool owned : {true, false}) {
+      for (auto& entry : entries) {
+        if (entry.owned != owned || !entry.cb || (owned && entry.owner.expired())) {
+          continue;
+        }
+        try {
+          entry.cb();
+        } catch (...) {
+          if (!first_exception) {
+            first_exception = std::current_exception();
+          }
+        }
       }
     }
-    return true;
+    if (first_exception) {
+      std::rethrow_exception(first_exception);
+    }
   }
 
   /// @brief Whether `Fire()` was called. Lock-free.
